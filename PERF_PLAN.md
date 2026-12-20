@@ -382,7 +382,7 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | Baseline (`61843d5`, as deployed) | 19.0 (recorded) | — | yes | — |
 | Baseline re-measured (with `-O2 -ffast-math`) | 19.6 (min/avg/p95/max 47.0/51.0/56.5/106.6 ms, mean of 3x90s) | 0 vs `-O0` (19.6; 48.5/50.3/50.0/89.8) — GPU-bound; `-O2` adopted for startup + headroom | yes | baseline |
 | 0 — wall-clock animation time | 19.6 (unchanged, as expected) | 0 | yes (motion now real-time at 19 fps) | kept (prerequisite, T1) |
-| 1 — direct rendering, drop FBO + blit | | | | |
+| 1 — direct rendering, drop FBO + blit | 19.8 (45.1/50.6/50.1/93.7 ms; run2 19.7, 44.4/50.1/50.0/106.7) | render-only 19.5→20.7 fps (avg 51.4→48.5 ms, −2.9); scanout fps flat on the vblank grid but frame min −2.6 ms toward the 33.3 step; cpu −1.7 ms; swap 0.4→1.6 ms (surface now a render target) | yes — mean abs diff 0.86/255, 24/921600 px >8, max 30 (depth16→24 + path rounding; imperceptible) | kept (vblank rule: frame time fell, fps flat) |
 | 2 — bake static sky | | | | |
 | 3 — sky last at far depth (LEQUAL) | | | | |
 | 4 — cubemap env lookups | | | | |
