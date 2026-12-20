@@ -387,9 +387,9 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | 3 — sky last at far depth (LEQUAL) | 29.3 (29.8/33.5/33.4/70.5 ms; run2 29.0, 29.3/37.1/55.1/67.0) | render-only 29.6→32.0 fps (avg 33.9→31.4); scanout +0.3-0.4 fps; clean-run frame p95 50.0→33.4 (frames hold the 2-vblank step) | yes — diff signature identical to T4 (0.52/255 mean, 24 hot px, none new) | kept |
 | 4 — cubemap env lookups | 29.7 (25.0/33.6/33.5/72.6 ms; run2 29.8, 25.6/33.3/40.1/65.7) | render-only 32.0→36.1 fps (avg 31.4→27.8); scanout +0.4-0.8 fps | yes — orientation/mirror/seams OK by eye; mean diff 0.88/255, 8522 hot px = reflection-filter change (expected, not a defect) | kept |
 | 5 — back-face culling (fixed windings) | 29.8 (26.0/33.3/33.4/71.4 ms; run2 29.8, 25.2/33.5/33.4/68.7) | render-only 36.1→38.0 fps (avg 27.8→26.4); scanout +0.1 fps | partial — opaque objects pixel-identical; reflection silhouettes changed (6.8k px, water region only): FRONT cull shows the mirrored outside consistently vs T6's draw-order-dependent inside. Heatmap + images in SDD ledger; flagged for user adjudication | kept |
-| 6a — depth-only clear | | | | |
-| 6b — mediump fragment varyings/uniforms | | | | |
-| 6c — integer pow → multiplies | | | | |
+| 6a — depth-only clear | (not shipped) | render-only avg 25.4→26.7 ms (+1.3-1.7, 3+3 interleaved A/B + 2 reproductions); min 22.0→23.0 | yes — pixel-identical (diff 0.0) | reverted — removing the color clear SLOWS this vc4 stack (mixed clear likely takes the fast-clear path) |
+| 6b — mediump fragment varyings/uniforms | (skipped) | — | — | skipped — varyings are already declared `highp` where needed; remaining float varyings are mediump; no candidate left that is not a visual-risk change (highest-risk lever, deferred behind measured need) |
+| 6c — integer pow → multiplies | (not shipped) | T7 25.0-25.4 avg; +8b 25.2-26.1; +8b+8c 24.9-25.1 (3x interleaved) | yes — pow variants pixel-identical (max diff 1) | reverted — pow removal is noise-level (±0.3 ms) under -ffast-math; not worth the shader churn |
 | 7 — build flags / housekeeping | | | | |
 | **Final** | | | | |
 
