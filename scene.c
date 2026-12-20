@@ -390,13 +390,15 @@ static double mono(void){
 
 int main(int argc,char**argv){
     int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0;
+    double tfix=-1.0;/* T1: >=0 pins animation time t (deterministic A/B captures) */
     for(int i=1;i<argc;i++){if(!strcmp(argv[i],"--frames")&&i+1<argc)frames=atoi(argv[++i]);
         if(!strcmp(argv[i],"--select")&&i+1<argc)sel=atoi(argv[++i]);
         if(!strcmp(argv[i],"--open")&&i+1<argc)ui_force(atoi(argv[++i]));
         if(!strcmp(argv[i],"--fps_ms")&&i+1<argc)fps_ms=atoi(argv[++i]);
         if(!strcmp(argv[i],"--scanout"))scanout=1;
         if(!strcmp(argv[i],"--noflip"))noflip=1;
-        if(!strcmp(argv[i],"--nosetcrtc"))nosetcrtc=1;}
+        if(!strcmp(argv[i],"--nosetcrtc"))nosetcrtc=1;
+        if(!strcmp(argv[i],"--tfix")&&i+1<argc)tfix=atof(argv[++i]);}
     /* B6: the pacing sleep used to be built as {0, fps_ms*1000000}, so any
        --fps_ms >= 1000 made tv_nsec invalid and nanosleep returned EINVAL
        immediately - the "pacing" sleep became a busy loop. Negative values did
@@ -628,7 +630,10 @@ int main(int argc,char**argv){
 
     double t0=mono(),tPrev=t0,tLast=t0,fMin=1e9,fMax=0;
     for(int f=0;f<frames;f++){
-        float t=1.0f+f*0.016f;
+        /* T1: wall-clock animation time. The old 1+f*0.016 tied scene speed to
+           frame rate (0.32x at 19 fps); now real-time regardless of fps.
+           --tfix F pins t=F for deterministic visual A/B captures. */
+        float t=(tfix>=0.0)?(float)tfix:(1.0f+(float)(mono()-t0));
         for(int q=0;q<inN;q++){struct input_event ev;
             while(read(inFD[q],&ev,sizeof(ev))==sizeof(ev)){
                 if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
