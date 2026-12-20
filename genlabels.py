@@ -2,7 +2,7 @@
 from PIL import Image, ImageDraw, ImageFont
 import os
 
-WORDS = ["MUSIC", "MAIL", "TERMINAL"]
+WORDS = ["MUSIC", "WIREGUARD", "TERMINAL"]
 OUT = os.path.join(os.path.dirname(__file__), "labels_data.h")
 
 # find a TTF; prefer something with character

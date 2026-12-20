@@ -1,23 +1,23 @@
 /*
  * ui.h - in-scene keyboard-driven UI for the Y2K desktop.
- * States: 0=scene, 1=music window, 2=mail inbox, 3=mail view.
+ * States: 0=scene, 1=music window, 2=WireGuard panel, 3=peer detail.
  * Esc closes/backs out everywhere; every panel shows its own key hints.
  * Text = Consolas atlas (font_data.h) drawn as cutout quads; panels = flat quads.
  */
 #ifndef UI_H
 #define UI_H
 #include <strings.h>
+#include <time.h>
 #include "font_data.h"
+#include "keymap.h"
+#include "wgctl.h"
 
 static int ui_state=0;
-static int mm_sel=0, ml_sel=0, mv_msg=-1, mt_sel=0, mvol=7;
+static int mm_sel=0, mt_sel=0, mvol=7;
 static char mtracks[24][48]; static int ntracks=0;
-static const char* mtitles[3]={"READ ME FIRST","WELCOME TO THE GRID","RE: DESKTOP ORB"};
-static const char* mfrom[3]={"grid","mom","orb daemon"};
-static const char* mbox[3][5]={
-    {"the marble orb is live on the tv.","arrows pick. enter opens.","esc closes.","- grid"},
-    {"saw the new desktop tonight.","the copper sphere is very shiny.","good work. - mom"},
-    {"reflection pass skipped 4 meshes.","you are welcome. - orb daemon"}};
+
+static WgApp wg;
+static int wg_sel=0, wg_top=0;
 
 static GLuint ui_prog=0, ui_font=0, ui_vbo=0;
 static int ui_lblU=0, ui_colU=0, ui_pU=0, ui_vU=0;
@@ -86,7 +86,38 @@ static void ui_panel(float x0,float y0,float x1,float y1,float z,
     ui_quad(x0+0.04f,y0+0.04f,x1-0.04f,y1-0.04f,z+0.01f,r*0.10f,g*0.12f,b*0.20f,vb,vi);
     ui_flush(proj,view,vi,r*0.10f,g*0.12f,b*0.20f,ui_prog,vb);
 }
+static float ui_w(const char*s,float sc){return (float)strlen(s)*FONT_CW*0.62f*sc;}
+static const WgPeer *ui_cur_peer(void){
+    int n=wg.model.npeers;
+    if(n<=0)return NULL;
+    int i=wg_sel;
+    if(i<0)i=0;
+    if(i>=n)i=n-1;
+    return &wg.model.peers[i];
+}
+static const char *ui_peer_label(const WgPeer*p){
+    static char buf[WG_KEY_MAX];
+    if(!p)return "";
+    if(p->name[0])return p->name;
+    wg_short_key(p->pubkey,buf,sizeof buf);
+    return buf;
+}
 static void ui_force(int u){ui_state=(u>=0&&u<=3)?u:0;}
+static void ui_tick(double now){
+    wg.refresh_enabled=(ui_state==2||ui_state==3)?1:0;
+    if((ui_state>=2&&ui_state<=4)||wg_is_busy(&wg)) wg_tick(&wg,now);
+    int n=wg.model.npeers;
+    if(n>0){
+        if(wg_sel<0)wg_sel=0;
+        if(wg_sel>n-1)wg_sel=n-1;
+        int maxtop=n-6; if(maxtop<0)maxtop=0;
+        if(wg_top<0)wg_top=0;
+        if(wg_top>maxtop)wg_top=maxtop;
+    }else{
+        wg_sel=0; wg_top=0;
+    }
+    if(ui_state==3&&n==0) ui_state=2;
+}
 static void ui_init(void){
     /* flat-color panel program */
     const char*vs="attribute vec3 aPos;uniform mat4 uProj,uView;"
@@ -119,6 +150,13 @@ static void ui_init(void){
         closedir(d);
     }
     if(ntracks==0){strncpy(mtracks[0],"(no tracks in ~/music)",47);ntracks=1;}
+    wg_init(&wg);
+    if(ui_state==2){
+        wg_open(&wg);
+    }else if(ui_state==3){
+        wg_open(&wg);
+        if(wg.model.npeers==0)ui_state=2;
+    }
 }
 static void ui_key(int code,int value,int*sel){
     if(!value)return;
@@ -127,12 +165,12 @@ static void ui_key(int code,int value,int*sel){
         else if(code==KEY_RIGHT)*sel=(*sel+1)%3;
         else if(code==KEY_ENTER||code==KEY_SPACE){
             if(*sel==0)ui_state=1;
-            else if(*sel==1)ui_state=2;
+            else if(*sel==1){wg_open(&wg);wg_sel=0;wg_top=0;ui_state=2;}
         }
         return;
     }
-    if(code==KEY_ESC){ui_state=0;return;}
     if(ui_state==1){
+        if(code==KEY_ESC){ui_state=0;return;}
         if(code==KEY_UP&&mt_sel>0)mt_sel--;
         if(code==KEY_DOWN&&mt_sel<ntracks-1)mt_sel++;
         if(code==KEY_LEFT&&mvol>0)mvol--;
@@ -140,13 +178,23 @@ static void ui_key(int code,int value,int*sel){
         return;
     }
     if(ui_state==2){
-        if(code==KEY_UP&&ml_sel>0)ml_sel--;
-        if(code==KEY_DOWN&&ml_sel<2)ml_sel++;
-        if(code==KEY_ENTER)mv_msg=ml_sel;
+        int n=wg.model.npeers;
+        if((code==KEY_UP||code==KEY_DOWN)&&(value==1||value==2)){
+            if(n<=0)return;
+            if(code==KEY_UP){if(wg_sel>0)wg_sel--;}
+            else{if(wg_sel<n-1)wg_sel++;}
+            if(wg_sel<wg_top)wg_top=wg_sel;
+            if(wg_sel>=wg_top+6)wg_top=wg_sel-5;
+            return;
+        }
+        if(value!=1)return;
+        if(code==KEY_ESC){ui_state=0;return;}
+        if(code==KEY_ENTER){if(n>0)ui_state=3;return;}
+        if(code==KEY_T){wg_toggle(&wg);return;}
         return;
     }
     if(ui_state==3){
-        if(code==KEY_ENTER||code==KEY_BACKSPACE)mv_msg=-1;
+        if(value==1&&(code==KEY_ENTER||code==KEY_ESC||code==KEY_BACKSPACE))ui_state=2;
         return;
     }
 }
@@ -163,46 +211,129 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
     glDisable(GL_BLEND);ui_alpha=1.0f;
     ui_panel(px,py,px+pw,py+ph,z,0.75f,0.78f,0.85f,proj,view,vb,&vi);
     float sc=0.010f, tx=px+0.25f, ty=py+ph-0.25f;
-    char line[128];
+    char line[160];
     if(ui_state==1){
         ui_text("MUSIC",tx,ty,sc*1.6f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
         ty-=0.35f;
         for(int i=0;i<ntracks;i++){
-            snprintf(line,128,"%s%s",i==mt_sel?"> ":"  ",mtracks[i]);
+            snprintf(line,sizeof line,"%s%s",i==mt_sel?"> ":"  ",mtracks[i]);
             ui_text(line,tx,ty,sc,i==mt_sel?1.0f:0.75f,i==mt_sel?0.85f:0.78f,i==mt_sel?0.55f:0.85f,proj,view,vb,&vi,lblP);
             ty-=0.26f;
         }
         ty-=0.1f;
-        snprintf(line,128,"NOW PLAYING: %s",ntracks>0?mtracks[mt_sel]:"-");
+        snprintf(line,sizeof line,"NOW PLAYING: %s",ntracks>0?mtracks[mt_sel]:"-");
         ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f,proj,view,vb,&vi,lblP);ty-=0.26f;
         char bars[32];int bi=0;for(int i=0;i<10;i++)bars[bi++]=i<mvol?'#':'.';bars[bi]=0;
-        snprintf(line,128,"VOL [%s] %d/10",bars,mvol);
+        snprintf(line,sizeof line,"VOL [%s] %d/10",bars,mvol);
         ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f,proj,view,vb,&vi,lblP);ty-=0.4f;
         ui_text("UP/DN SELECT   L/R VOLUME   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
         return;
     }
     if(ui_state==2){
-        ui_text("INBOX",tx,ty,sc*1.6f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);ty-=0.35f;
-        for(int i=0;i<3;i++){
-            snprintf(line,128,"%s%d. %s  [%s]",i==ml_sel?"> ":"  ",i+1,mtitles[i],mfrom[i]);
-            ui_text(line,tx,ty,sc,i==ml_sel?1.0f:0.75f,i==ml_sel?0.85f:0.78f,i==ml_sel?0.55f:0.85f,proj,view,vb,&vi,lblP);
-            ty-=0.26f;
+        ui_text("WIREGUARD",tx,ty,sc*1.6f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        const char*sw=wg_state_word(&wg);
+        if(sw&&sw[0]){
+            ui_text(sw,px+pw-0.25f-ui_w(sw,sc),ty,sc,1.0f,0.85f,0.55f,proj,view,vb,&vi,lblP);
+        }else{
+            const char*st=wg.up?"UP":"DOWN";
+            ui_text(st,px+pw-0.25f-ui_w(st,sc),ty,sc,
+                    wg.up?0.55f:0.6f,wg.up?1.0f:0.65f,wg.up?0.6f:0.75f,
+                    proj,view,vb,&vi,lblP);
         }
-        ty-=0.3f;
-        ui_text("UP/DN SELECT   ENTER READ   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        snprintf(line,sizeof line,"%s %s udp/%s",WG_IFACE,
+                 wg.model.address[0]?wg.model.address:"-",
+                 wg.model.listen_port[0]?wg.model.listen_port:"-");
+        ui_text(line,tx,ty-0.42f,sc,0.8f,0.9f,1.0f,proj,view,vb,&vi,lblP);
+        if(wg.model.pubkey[0]){
+            snprintf(line,sizeof line,"PUBLIC KEY %s",wg.model.pubkey);
+            ui_text(line,tx,ty-0.68f,sc*0.9f,0.72f,0.82f,0.92f,proj,view,vb,&vi,lblP);
+        }
+        int n=wg.model.npeers;
+        if(n>0){
+            if(wg_sel<0)wg_sel=0;
+            if(wg_sel>n-1)wg_sel=n-1;
+            if(wg_sel<wg_top)wg_top=wg_sel;
+            if(wg_sel>=wg_top+6)wg_top=wg_sel-5;
+            int maxtop=n-6; if(maxtop<0)maxtop=0;
+            if(wg_top<0)wg_top=0;
+            if(wg_top>maxtop)wg_top=maxtop;
+        }else{wg_sel=0;wg_top=0;}
+        float ry=3.05f;
+        if(n==0){
+            ui_text("(no peers)",tx,ry,sc,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        }else{
+            for(int i=wg_top;i<n&&i<wg_top+6;i++){
+                const WgPeer*p=&wg.model.peers[i];
+                char label[WG_KEY_MAX],ago[32],rx[32],txs[32];
+                if(p->name[0])snprintf(label,sizeof label,"%s",p->name);
+                else wg_short_key(p->pubkey,label,sizeof label);
+                wg_fmt_ago(p->handshake,(long long)time(NULL),ago,sizeof ago);
+                wg_fmt_bytes(p->rx,rx,sizeof rx);
+                wg_fmt_bytes(p->tx,txs,sizeof txs);
+                snprintf(line,sizeof line,"%c %-10.10s %-16.16s %-11.11s %s / %s",
+                         i==wg_sel?'>':' ',label,
+                         p->allowed[0]?p->allowed:"-",ago,rx,txs);
+                int sel=i==wg_sel;
+                ui_text(line,tx,ry,sc,sel?1.0f:0.78f,sel?0.85f:0.82f,sel?0.55f:0.90f,proj,view,vb,&vi,lblP);
+                ry-=0.26f;
+            }
+        }
+        if(wg.status[0]){
+            snprintf(line,sizeof line,"%.78s",wg.status);
+            ui_text(line,tx,0.90f,sc*0.9f,
+                    wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f,
+                    proj,view,vb,&vi,lblP);
+        }
+        ui_text("UP/DN PEER  ENTER DETAILS  T TOGGLE  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
         return;
     }
     if(ui_state==3){
-        ui_text(mtitles[mv_msg<0?0:mv_msg],tx,ty,sc*1.4f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
-        ty-=0.3f;
-        snprintf(line,128,"from: %s",mfrom[mv_msg<0?0:mv_msg]);
-        ui_text(line,tx,ty,sc*0.9f,0.7f,0.75f,0.85f,proj,view,vb,&vi,lblP);ty-=0.3f;
-        for(int i=0;i<5;i++){
-            ui_text(mbox[mv_msg<0?0:mv_msg][i],tx,ty,sc,0.85f,0.88f,0.95f,proj,view,vb,&vi,lblP);
-            ty-=0.24f;
+        const WgPeer*p=ui_cur_peer();
+        ui_text(p?ui_peer_label(p):"PEER",tx,ty,sc*1.4f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        float y=ty-0.42f;
+        const float vx=tx+1.05f;
+        if(p){
+            char val[512],ago[32],rx[32],txs[32],ka[16];
+            ui_text("PUBLIC KEY",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+            ui_text(p->pubkey[0]?p->pubkey:"-",vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            y-=0.26f;
+            const char*al=p->allowed[0]?p->allowed:"-";
+            size_t alen=strlen(al),off=0;
+            int first=1;
+            do{
+                char seg[67];
+                size_t chunk=alen-off;
+                if(chunk>66)chunk=66;
+                memcpy(seg,al+off,chunk);seg[chunk]='\0';
+                if(first)ui_text("ALLOWED IPS",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+                ui_text(seg,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+                y-=0.26f;
+                off+=chunk;
+                first=0;
+            }while(off<alen);
+            ui_text("ENDPOINT",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+            ui_text(p->endpoint[0]?p->endpoint:"(none)",vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            y-=0.26f;
+            wg_fmt_ago(p->handshake,(long long)time(NULL),ago,sizeof ago);
+            ui_text("HANDSHAKE",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+            ui_text(ago,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            y-=0.26f;
+            wg_fmt_bytes(p->rx,rx,sizeof rx);
+            wg_fmt_bytes(p->tx,txs,sizeof txs);
+            snprintf(val,sizeof val,"rx %s / tx %s",rx,txs);
+            ui_text("TRANSFER",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+            ui_text(val,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            y-=0.26f;
+            if(p->keepalive>0)snprintf(ka,sizeof ka,"%ds",p->keepalive);
+            else snprintf(ka,sizeof ka,"off");
+            ui_text("KEEPALIVE",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+            ui_text(ka,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            y-=0.26f;
+            ui_text("PRESHARED",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
+            ui_text(p->psk_set?"set":"none",vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            y-=0.26f;
         }
-        ty-=0.2f;
-        ui_text("ENTER/BACKSPACE BACK   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        ui_text("ENTER/BACKSPACE BACK   ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
         return;
     }
 }
