@@ -675,7 +675,7 @@ int main(int argc,char**argv){
        included, so the dither is baked in). */
     GLuint skyBakeTex=0,bakeP=0;
     {
-        const char*bvs="attribute vec2 pos;varying vec2 uv;void main(){uv=pos*0.5+0.5;gl_Position=vec4(pos,0.0,1.0);}";
+        const char*bvs="attribute vec2 pos;varying vec2 uv;void main(){uv=pos*0.5+0.5;gl_Position=vec4(pos,1.0,1.0);}";/* T5: far plane; replay uses LEQUAL+mask-off */
         const char*bfs="precision mediump float;varying vec2 uv;uniform sampler2D uTex;void main(){gl_FragColor=texture2D(uTex,uv);}";/* T4 DEBUG bisect2: sample again */
         bakeP=glCreateProgram();
         GLuint bv=compile(GL_VERTEX_SHADER,bvs),bf=compile(GL_FRAGMENT_SHADER,bfs);
@@ -744,19 +744,7 @@ int main(int argc,char**argv){
         PT_B(0);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-
-        if(tg_sky){/* T4: replay the baked sky - one textured quad. Depth off:
-                      the quad is pure background; objects occlude via their own
-                      depth against the 1.0 clear (same semantics as the old
-                      procedural sky at z=0.999, which nothing ever reached). */
-        glDisable(GL_DEPTH_TEST);
-        glUseProgram(bakeP);
-        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,skyBakeTex);
-        glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
-        glEnable(GL_DEPTH_TEST);
-        }
-        PT_E(0);
+        PT_E(0);/* T5: sky replay moved to after the opaque pass (PT_B(6) below) */
 
         PT_B(1);
         if(tg_water){
@@ -816,6 +804,19 @@ int main(int argc,char**argv){
             if(mi2==7)glDrawArrays(GL_LINES,0,m_wire.nv);
             else glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
         PT_E(3);
+
+        if(tg_sky){/* T5: sky last at far depth - LEQUAL + depth-mask off so the
+                      quad only paints background pixels (clear depth 1.0); water
+                      and objects keep their depth, reflections survive. */
+        PT_B(6);
+        glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_FALSE);
+        glUseProgram(bakeP);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,skyBakeTex);
+        glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        glDepthMask(GL_TRUE);glDepthFunc(GL_LESS);
+        PT_E(6);
+        }
 
         if(tg_ui){/* T2: --no-ui skips labels AND ui_draw */
         PT_B(4);
@@ -901,7 +902,7 @@ int main(int argc,char**argv){
                 fprintf(stderr,"timing %df avg/p95 ms: cpu %.2f/%.2f swap %.2f/%.2f setplane %.2f/%.2f sleep %.2f/%.2f\n",
                         NRING,cav*1000,cp9*1000,sav*1000,sp9*1000,pav*1000,pp9*1000,lav*1000,lp9*1000);
                 if(pass_time){
-                    static const char*nm[NPASS]={"sky","water","refl","scene","lbl","ui","blit"};
+                    static const char*nm[NPASS]={"clear","water","refl","scene","lbl","ui","sky"};
                     char buf[256];int off=0;
                     for(int q=0;q<NPASS;q++){double m2,a2,p2,x2;
                         ring_stat(pring[q],prn[q],&m2,&a2,&p2,&x2);
