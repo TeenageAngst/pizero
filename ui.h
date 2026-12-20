@@ -87,15 +87,23 @@ static void ui_panel(float x0,float y0,float x1,float y1,float z,
     ui_quad(x0+0.04f,y0+0.04f,x1-0.04f,y1-0.04f,z+0.01f,r*0.10f,g*0.12f,b*0.20f,vb,vi);
     ui_flush(proj,view,vi,r*0.10f,g*0.12f,b*0.20f,ui_prog,vb);
 }
+/* A2: tbuf is [18][77] and sits among other file-scope globals. The old
+   ui_term_put wrote tbuf[trow][tcol++] BEFORE the trow>=18 scroll check, so a
+   printable char on the last row wrapped trow to 18 and wrote past tbuf into
+   whatever follows it in BSS. Scroll first, then write. */
+static void ui_term_scroll(void){
+    if(trow<18)return;
+    for(int i=1;i<18;i++)for(int j=0;j<76;j++)tbuf[i-1][j]=tbuf[i][j];
+    trow=17;for(int j=0;j<76;j++)tbuf[17][j]=' ';
+}
 static void ui_term_put(char c){
-    if(c=='\n'){trow++;tcol=0;}
+    if(c=='\n'){trow++;tcol=0;ui_term_scroll();}
     else if(c=='\b'){if(tcol>0)tcol--;}
     else if((unsigned char)c>=32&&(unsigned char)c<=126){
         if(tcol>=76){trow++;tcol=0;}
-        tbuf[trow][tcol++]=c;
+        ui_term_scroll();/* clamp BEFORE the write - this ordering was the bug */
+        if(trow>=0&&trow<18&&tcol>=0&&tcol<77)tbuf[trow][tcol++]=c;
     }
-    if(trow>=18){for(int i=1;i<18;i++)for(int j=0;j<76;j++)tbuf[i-1][j]=tbuf[i][j];
-                 trow=17;for(int j=0;j<76;j++)tbuf[17][j]=' ';}
 }
 static char ui_keychar(int code){
     switch(code){
