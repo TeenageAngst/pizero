@@ -399,6 +399,32 @@ static void wg_fmt_ago(long long handshake, long long now, char *out, size_t cap
     else snprintf(out, cap, "%lldd ago", d / 86400);
 }
 
+/* Validate a plain-text public-IP echo reply: trim whitespace, strip one pair
+   of surrounding brackets, require at least one digit and one '.' or ':' and
+   only IP-ish characters, max 45 chars. *out is untouched on failure. */
+static int wg_parse_pubip(const char *s, char *out, size_t cap) {
+    size_t n, i;
+    int digits = 0, sep = 0;
+    if (!s || !out || cap == 0) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    n = strlen(s);
+    while (n > 0 && (s[n-1]==' '||s[n-1]=='\t'||s[n-1]=='\r'||s[n-1]=='\n')) n--;
+    if (n >= 2 && s[0] == '[' && s[n-1] == ']') { s++; n -= 2; }
+    if (n == 0 || n > 45) return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') digits = 1;
+        else if (c == '.' || c == ':') sep = 1;
+        else if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { /* IPv6 hex */ }
+        else return 0;
+    }
+    if (!digits || !sep) return 0;
+    if (n + 1 > cap) return 0;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return 1;
+}
+
 /* ---- editor buffer ---- */
 
 enum {

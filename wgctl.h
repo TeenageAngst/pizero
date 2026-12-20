@@ -38,7 +38,8 @@ typedef enum {
     WG_ACT_STRIP,
     WG_ACT_APPLY,
     WG_ACT_ROLLBACK,
-    WG_ACT_REFRESH
+    WG_ACT_REFRESH,
+    WG_ACT_PUBLICIP
 } WgAct;
 
 typedef struct {
@@ -62,6 +63,10 @@ typedef struct {
     char apply_err[128];
     char status[160];
     int status_err;
+    char pubip[48];
+    int pubip_pending;
+    int pubip_wanted;
+    double last_pubip;
     double last_refresh;
 } WgApp;
 
@@ -376,6 +381,17 @@ static int wg_launch(WgApp *wg, WgAct act, char *const argv[]) {
     return 1;
 }
 
+/* Public IP of this Pi (what client devices need as the tunnel endpoint):
+   ask an echo service over plain HTTP; the panel shows the result. */
+static int wg_pubip_query(WgApp *wg, double now) {
+    char *argv[] = { "curl", "-s", "-m", "5", "http://api.ipify.org", NULL };
+    if (wg_is_busy(wg) || wg->pubip_pending) return 0;
+    if (!wg_launch(wg, WG_ACT_PUBLICIP, argv)) return 0;
+    wg->pubip_pending = 1;
+    wg->last_pubip = now;
+    return 1;
+}
+
 static void wg_set_cmd_error(WgApp *wg, const char *last, const char *fallback) {
     if (last && last[0]) wg_set_status(wg, 1, "%s", last);
     else wg_set_status(wg, 1, "%s", fallback);
@@ -665,6 +681,12 @@ static void wg_handle_done(WgApp *wg, WgAct done) {
             (void)wg_dump_apply(&wg->model, wg->proc.out);
         }
         break;
+    case WG_ACT_PUBLICIP:
+        wg->pubip_pending = 0;
+        if (wg_proc_ok(&wg->proc) &&
+            !wg_parse_pubip(wg->proc.out, wg->pubip, sizeof wg->pubip))
+            wg->pubip[0] = '\0';
+        break;
     default:
         break;
     }
@@ -698,6 +720,12 @@ static void wg_tick(WgApp *wg, double now) {
             wg->last_refresh = now;
         }
     }
+
+    /* keep the panel's endpoint line fresh: retry a failed query after 10 s,
+       a good one after 5 min */
+    if (wg->pubip_wanted && wg->act == WG_ACT_IDLE && !wg->pubip_pending &&
+        now - wg->last_pubip >= (wg->pubip[0] ? 300.0 : 10.0))
+        wg_pubip_query(wg, now);
 }
 
 #endif

@@ -167,6 +167,7 @@ static const char *ui_peer_label(const WgPeer*p){
 static void ui_force(int u){ui_state=(u>=0&&u<=4)?u:0;}
 static void ui_tick(double now){
     wg.refresh_enabled=(ui_state==2||ui_state==3)?1:0;
+    wg.pubip_wanted=(ui_state==2)?1:0;
     if((ui_state>=2&&ui_state<=4)||wg_is_busy(&wg)) wg_tick(&wg,now);
     int n=wg.model.npeers;
     if(n<=0){
@@ -402,13 +403,23 @@ static void ui_draw(float*proj,float*view,float t){
                  wg.model.address[0]?wg.model.address:"-",
                  wg.model.listen_port[0]?wg.model.listen_port:"-");
         ui_text(line,tx,ty-0.42f,sc,0.8f,0.9f,1.0f);
+        /* endpoint clients paste into their config: public IP + listen port */
+        if(wg.pubip_pending)
+            snprintf(line,sizeof line,"ENDPOINT (querying...)");
+        else if(wg.pubip[0]&&wg.model.listen_port[0])
+            snprintf(line,sizeof line,"ENDPOINT %s:%s",wg.pubip,wg.model.listen_port);
+        else if(wg.pubip[0])
+            snprintf(line,sizeof line,"ENDPOINT %s",wg.pubip);
+        else
+            snprintf(line,sizeof line,"ENDPOINT (unknown)");
+        ui_text(line,tx,ty-0.64f,sc,0.8f,0.9f,1.0f);
         if(wg.model.pubkey[0]){
             snprintf(line,sizeof line,"PUBLIC KEY %s",wg.model.pubkey);
-            ui_text(line,tx,ty-0.68f,sc*0.9f,0.72f,0.82f,0.92f);
+            ui_text(line,tx,ty-0.86f,sc*0.9f,0.72f,0.82f,0.92f);
         }
         int n=wg.model.npeers;
         int exit_sel=wg_on_exit||n==0; /* selection/scroll clamps live in ui_tick */
-        float ry=3.05f;
+        float ry=2.94f;
         if(n==0){
             ui_text("(no peers)",tx,ry,sc,0.6f,0.65f,0.75f);
         }else{
@@ -425,7 +436,7 @@ static void ui_draw(float*proj,float*view,float t){
                          p->allowed[0]?p->allowed:"-",ago,rx,txs);
                 int sel=i==wg_sel&&!exit_sel;
                 ui_text(line,tx,ry,sc,sel?1.0f:0.78f,sel?0.85f:0.82f,sel?0.55f:0.90f);
-                ry-=0.26f;
+                ry-=0.25f;
             }
         }
         /* EXIT button: marker + spinning mint cone with the label written over

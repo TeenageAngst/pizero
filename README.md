@@ -106,8 +106,11 @@ spins) while peer detail and the editor redraw on demand (input, status
 changes, the 2 s refresh, or the clock second) and idle on a short input poll.
 
 The panel shows tunnel state (UP/DOWN/transitioning), interface address/port,
-server public key, and peers (name from the first `#`/`;` comment in each
-`[Peer]` block, else the short public key; allowed IPs, last handshake, rx/tx).
+the public endpoint clients need (`ENDPOINT <public IP>:<port>` — the public IP
+is fetched from an echo service while the panel is open and retried after 10 s
+if the query fails), server public key, and peers (name from the first
+`#`/`;` comment in each `[Peer]` block, else the short public key; allowed IPs,
+last handshake, rx/tx).
 While open and UP it refreshes from `wg show all dump` every 2 s. Peer details
 show the full public key, allowed IPs, endpoint, handshake, transfer,
 keepalive, and preshared key set/none. Private and preshared key **values** are

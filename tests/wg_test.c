@@ -223,6 +223,33 @@ static void test_formatters(void) {
     CHECK(strcmp(out, "1d ago") == 0);
 }
 
+static void test_pubip_parse(void) {
+    char out[48];
+    char longip[47];
+
+    CHECK(wg_parse_pubip("73.212.136.176\n", out, sizeof out) == 1);
+    CHECK(strcmp(out, "73.212.136.176") == 0);
+    CHECK(wg_parse_pubip("  2001:db8::1  \r\n", out, sizeof out) == 1);
+    CHECK(strcmp(out, "2001:db8::1") == 0);
+    CHECK(wg_parse_pubip("[2001:db8::1]", out, sizeof out) == 1);
+    CHECK(strcmp(out, "2001:db8::1") == 0);
+    CHECK(wg_parse_pubip("1.2", out, sizeof out) == 1);
+    CHECK(strcmp(out, "1.2") == 0);
+    strcpy(out, "keep");
+    CHECK(wg_parse_pubip("not an ip", out, sizeof out) == 0);
+    CHECK(strcmp(out, "keep") == 0);
+    CHECK(wg_parse_pubip("<html><body>403 Forbidden</body></html>", out, sizeof out) == 0);
+    CHECK(strcmp(out, "keep") == 0);
+    CHECK(wg_parse_pubip("", out, sizeof out) == 0);
+    CHECK(wg_parse_pubip(" \t\r\n ", out, sizeof out) == 0);
+    CHECK(wg_parse_pubip("12345678", out, sizeof out) == 0); /* digits but no dot/colon */
+    memset(longip, '1', 46); longip[46] = '\0';
+    CHECK(wg_parse_pubip(longip, out, sizeof out) == 0); /* > 45 chars */
+    CHECK(wg_parse_pubip("73.212.136.176", out, 8) == 0); /* does not fit cap */
+    CHECK(wg_parse_pubip("1.2.3.4", out, 8) == 1);        /* fits cap exactly */
+    CHECK(strcmp(out, "1.2.3.4") == 0);
+}
+
 static void test_editor_load(void) {
     WgEditor ed, snap;
     char out[64];
@@ -463,6 +490,7 @@ int main(void) {
     test_conf_overflow();
     test_dump_apply();
     test_formatters();
+    test_pubip_parse();
     test_editor_load();
     test_editor_text_cap();
     test_editor_edits();
