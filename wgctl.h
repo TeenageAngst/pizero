@@ -620,6 +620,29 @@ static void wg_rollback_done(WgApp *wg) {
 
 /* ---- tick / state machine ---- */
 
+/* Keep only dump lines belonging to WG_IFACE (first tab field), in place. */
+static void wg_filter_iface(char *out) {
+    size_t ifl = strlen(WG_IFACE);
+    char *r = out, *w = out;
+
+    while (*r) {
+        char *line = r;
+        size_t len;
+        int keep;
+        while (*r && *r != '\n') r++;
+        len = (size_t)(r - line);
+        keep = (len > ifl && (line[ifl] == '\t' || line[ifl] == ' ') &&
+                memcmp(line, WG_IFACE, ifl) == 0);
+        if (keep) {
+            memmove(w, line, len);
+            w += len;
+            if (*r == '\n') *w++ = '\n';
+        }
+        if (*r == '\n') r++;
+    }
+    *w = '\0';
+}
+
 static void wg_handle_done(WgApp *wg, WgAct done) {
     switch (done) {
     case WG_ACT_ENABLE:
@@ -637,8 +660,10 @@ static void wg_handle_done(WgApp *wg, WgAct done) {
         wg_rollback_done(wg);
         break;
     case WG_ACT_REFRESH:
-        if (wg_proc_ok(&wg->proc))
+        if (wg_proc_ok(&wg->proc)) {
+            wg_filter_iface(wg->proc.out);
             (void)wg_dump_apply(&wg->model, wg->proc.out);
+        }
         break;
     default:
         break;
@@ -665,7 +690,7 @@ static void wg_tick(WgApp *wg, double now) {
 
     if (wg->act == WG_ACT_IDLE && wg->up && wg->refresh_enabled &&
         (wg->refresh_due || now - wg->last_refresh >= 2.0)) {
-        char *argv[] = { "wg", "show", WG_IFACE, "dump", NULL };
+        char *argv[] = { "wg", "show", "all", "dump", NULL };
         wg->refresh_due = 0;
         wg->last_refresh = now;
         if (!wg_launch(wg, WG_ACT_REFRESH, argv)) {

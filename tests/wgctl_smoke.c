@@ -245,6 +245,8 @@ int main(void) {
     CHECK(wg.up == 1);
     {
         const char *dump =
+            "other OTHERPRIV OTHERPUB 51820 off\n"
+            "other OTHERPEER (none) (none) 10.9.0.2/32 1700000000 999 999 off\n"
             "wgt0 SECRETKEY PUBKEY 443 off\n"
             "wgt0 PHONEPUB (none) 198.51.100.5:51820 10.6.0.2/32 1700000000 2048 1024 off\n";
         write_text(DIR "/dump", dump);
@@ -253,7 +255,7 @@ int main(void) {
     wg.refresh_due = 1;
     tick(&wg, &t);
     settle(&wg, &t);
-    CHECK(log_contains("wg show wgt0 dump"));
+    CHECK(log_contains("wg show all dump"));
     CHECK(strcmp(wg.model.pubkey, "PUBKEY") == 0);
     CHECK(wg.model.npeers == 1);
     CHECK(strcmp(wg.model.peers[0].endpoint, "198.51.100.5:51820") == 0);
@@ -282,10 +284,10 @@ int main(void) {
     CHECK(stat(WG_CONF_FILE, &st) == 0 && (st.st_mode & 0777) == 0600);
     CHECK(log_contains("wg-quick strip /tmp/wgsmoke/.wgt0.tmp.conf"));
     CHECK(log_contains("systemctl restart wg-quick@wgt0"));
-    CHECK(log_contains("wg show wgt0 dump"));
+    CHECK(log_contains("wg show all dump"));
     CHECK(log_pos("wg-quick strip") >= 0);
     CHECK(log_pos("systemctl restart wg-quick@wgt0") > log_pos("wg-quick strip"));
-    CHECK(log_pos("wg show wgt0 dump") > log_pos("systemctl restart wg-quick@wgt0"));
+    CHECK(log_pos("wg show all dump") > log_pos("systemctl restart wg-quick@wgt0"));
 
     /* 4. busy save */
     insert_str(&wg.ed, "# busy\n");
@@ -447,7 +449,7 @@ int main(void) {
     CHECK(strcmp(wg.model.peers[0].name, "phone") == 0);
     CHECK(wg_is_busy(&wg));
     settle(&wg, &t);
-    CHECK(log_contains("wg show wgt0 dump"));
+    CHECK(log_contains("wg show all dump"));
     CHECK(editor_contains(&wg.ed, "# keep"));
     CHECK(wg.ed.dirty == 1);
     CHECK(wg.editor_open == 1);
