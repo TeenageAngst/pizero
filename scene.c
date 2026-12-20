@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <dirent.h>
+#include <sys/ioctl.h>
 #include <linux/input.h>
 #include "labels_data.h"
 #include "ui.h"
@@ -428,6 +429,20 @@ static GLuint linkP(const char*vs,const char*fs){GLuint p=glCreateProgram();
 
 typedef struct{float z;int kind;int idx;}Item;
 static int cmp(const void*a,const void*b){float d=((const Item*)a)->z-((const Item*)b)->z;return d<0?-1:d>0?1:0;}
+/* ---- terminal zoom presentation state ---- */
+enum { PM_DESK=0, PM_ZOOM_IN=1, PM_TERM=2, PM_ZOOM_OUT=3 };
+static int pmode=PM_DESK;
+static double zoom_t0=0;
+static float zoom_ry0=0, zoom_target_ry=0, zoom_ly0=1.7f;
+static float zoom_out_ry0=0, zoom_out_rx0=0, zoom_out_ly0=1.7f, zoom_out_koff=0;
+static float zoom_out_eye[3]={0,0,0}, zoom_out_ctr[3]={0,0,0};
+static int zoom_pose_on=0;
+static float zoom_pose_ry=0, zoom_pose_rx=0, zoom_pose_ly=1.7f;
+static const float SEAT_EYE[3]={0.0f,2.6f,11.0f}, SEAT_CTR[3]={0.0f,1.8f,0.0f};
+static const float TERM_EYE[3]={2.8f,1.7f,5.74f}, TERM_CTR[3]={2.8f,1.7f,4.6f};
+#define ZOOM_SECS 0.45f
+#define ZOOM_TAU (2.0f*(float)M_PI)
+
 #define N_STEPS 40
 static int imodel(const Item*it,float t,float*m,float*mat,float*obj){
     *obj=-1.0f;
@@ -439,7 +454,9 @@ static int imodel(const Item*it,float t,float*m,float*mat,float*obj){
     case 3:{int i=it->idx;float x=(i==0)?-4.4f:4.4f;m_model(m,x,0,-1.5f,0,0,1,1,1);*mat=1;return 5;}
     case 4:m_model(m,5.6f,0,0.8f,0.6f,0,1.15f,1.15f,1.15f);*mat=1;return 6;
     case 5:{int i=it->idx;float lx=(i-1)*2.8f,ly=1.7f+0.08f*sinf(t*1.5f+i);
-        float tilt=(i==2)?0.45f:((i==0)?0.30f:0);m_model(m,lx,ly,4.6f,t*0.6f+i*0.7f,tilt,1,1,1);
+        float ry=t*0.6f+i*0.7f,tilt=(i==2)?0.45f:((i==0)?0.30f:0);
+        if(i==2&&zoom_pose_on){ly=zoom_pose_ly;ry=zoom_pose_ry;tilt=zoom_pose_rx;}
+        m_model(m,lx,ly,4.6f,ry,tilt,1,1,1);
         *mat=0;*obj=(float)i;return (i==0)?4:((i==1)?2:3);}
     case 6:m_model(m,0,4.6f,-8.5f,t*0.25f,0.9f,4.2f,4.2f,4.2f);*mat=4;return 7;
     }
@@ -452,6 +469,42 @@ static int imodel(const Item*it,float t,float*m,float*mat,float*obj){
 static double mono(void){
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
     return (double)ts.tv_sec+1e-9*(double)ts.tv_nsec;
+}
+static float smooth01(float u){
+    if(u<0.0f)u=0.0f; if(u>1.0f)u=1.0f;
+    return u*u*(3.0f-2.0f*u);
+}
+static void input_grab(int *fds,int n,int on){
+    for(int i=0;i<n;i++){
+        if(ioctl(fds[i],EVIOCGRAB,(void*)(intptr_t)(on?1:0))<0&&on)
+            fprintf(stderr,"EVIOCGRAB fd %d failed: %s\n",fds[i],strerror(errno));
+    }
+}
+static void zoom_in_begin(float t,int *fds,int n){
+    float live_ry=t*0.6f+1.4f, live_ly=1.7f+0.08f*sinf(1.5f*t+2.0f);
+    pmode=PM_ZOOM_IN;
+    zoom_t0=mono();
+    zoom_ry0=live_ry;
+    zoom_target_ry=roundf(live_ry/((float)M_PI*0.5f))*((float)M_PI*0.5f);
+    zoom_ly0=live_ly;
+    zoom_pose_on=1;
+    zoom_pose_ry=live_ry;
+    zoom_pose_rx=0.45f;
+    zoom_pose_ly=live_ly;
+    term_reset_mods();
+    input_grab(fds,n,1);
+}
+static void zoom_out_begin(const float *eye0,const float *ctr0,float t){
+    float live_ry=t*0.6f+1.4f;
+    pmode=PM_ZOOM_OUT;
+    zoom_t0=mono();
+    for(int k=0;k<3;k++){zoom_out_eye[k]=eye0[k];zoom_out_ctr[k]=ctr0[k];}
+    zoom_out_ry0=zoom_pose_ry;
+    zoom_out_rx0=zoom_pose_rx;
+    zoom_out_ly0=zoom_pose_ly;
+    zoom_out_koff=roundf((zoom_pose_ry-live_ry)/ZOOM_TAU)*ZOOM_TAU;
+    zoom_pose_on=1;
+    term_reset_mods();
 }
 /* T9: evdev timestamps on this kernel (6.18/rpt) are CLOCK_REALTIME, not
    MONOTONIC (verified: event sec ~ epoch). Latency must use the same clock
@@ -748,7 +801,7 @@ int main(int argc,char**argv){
     float tf=tanf(27.5f*(float)M_PI/180),asp=(float)W/(float)H;
     float rs[3]={rgt[0]*tf*asp,rgt[1]*tf*asp,rgt[2]*tf*asp};
     float us[3]={upv[0]*tf,upv[1]*tf,upv[2]*tf};
-    if(term_test){ eye[0]=2.8f;eye[1]=1.7f;eye[2]=5.74f; ctr[0]=2.8f;ctr[1]=1.7f;ctr[2]=4.6f; m_lookat(view,eye,ctr,up); term_open(); }
+    if(term_test){ term_open(); pmode=PM_TERM; zoom_pose_on=1; zoom_pose_ry=0; zoom_pose_rx=0; zoom_pose_ly=1.7f; for(int k=0;k<3;k++){eye[k]=TERM_EYE[k];ctr[k]=TERM_CTR[k];} m_lookat(view,eye,ctr,up); }
 
     /* T4: bake the static sky once at startup. The camera never moves and the
        sky shader has no u_time, so the sky image is identical every frame;
@@ -835,14 +888,47 @@ int main(int argc,char**argv){
                     double now=rtmono(),et=(double)ev.input_event_sec+(double)ev.input_event_usec*1e-6;
                     if(ev.value==1&&now-et>=0.0&&now-et<2.0){evStamp=et;nStamp++;}
                     else if(ev.value==1)nStale++;}
-                if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
+                if(ev.type==EV_KEY){
+                    if(pmode==PM_TERM){
+                        if(ev.value==1&&(ev.code==KEY_LEFTMETA||ev.code==KEY_RIGHTMETA))zoom_out_begin(eye,ctr,t);
+                        else if(term_key(ev.code,ev.value))zoom_out_begin(eye,ctr,t);
+                    } else if(pmode==PM_DESK){
+                        if(ui_state==0&&sel==2&&ev.value==1&&(ev.code==KEY_ENTER||ev.code==KEY_SPACE)){
+                            if(term_is_open()||term_open()==0)zoom_in_begin(t,inFD,inN);
+                        } else ui_key(ev.code,ev.value,&sel);
+                    }
+                    /* PM_ZOOM_IN / PM_ZOOM_OUT: ignore keys */
+                }
               }}
         term_pump();
+        if((pmode==PM_TERM||pmode==PM_ZOOM_IN)&&term_is_dead()) zoom_out_begin(eye,ctr,t);
+        if(pmode==PM_ZOOM_IN||pmode==PM_ZOOM_OUT){
+            float u=(float)((mono()-zoom_t0)/ZOOM_SECS);
+            float p;
+            if(u<0.0f)u=0.0f; if(u>1.0f)u=1.0f;
+            p=smooth01(u);
+            if(pmode==PM_ZOOM_IN){
+                for(int k=0;k<3;k++){eye[k]=SEAT_EYE[k]+(TERM_EYE[k]-SEAT_EYE[k])*p;ctr[k]=SEAT_CTR[k]+(TERM_CTR[k]-SEAT_CTR[k])*p;}
+                zoom_pose_ry=zoom_ry0+(zoom_target_ry-zoom_ry0)*p;
+                zoom_pose_rx=0.45f*(1.0f-p);
+                zoom_pose_ly=zoom_ly0+(1.7f-zoom_ly0)*p;
+                if(u>=1.0f)pmode=PM_TERM;
+            } else {
+                float live_ry=t*0.6f+1.4f, live_ly=1.7f+0.08f*sinf(1.5f*t+2.0f);
+                for(int k=0;k<3;k++){eye[k]=zoom_out_eye[k]+(SEAT_EYE[k]-zoom_out_eye[k])*p;ctr[k]=zoom_out_ctr[k]+(SEAT_CTR[k]-zoom_out_ctr[k])*p;}
+                zoom_pose_ry=zoom_out_ry0+((live_ry+zoom_out_koff)-zoom_out_ry0)*p;
+                zoom_pose_rx=zoom_out_rx0+(0.45f-zoom_out_rx0)*p;
+                zoom_pose_ly=zoom_out_ly0+(live_ly-zoom_out_ly0)*p;
+                if(u>=1.0f){pmode=PM_DESK;zoom_pose_on=0;input_grab(inFD,inN,0);}
+            }
+            m_lookat(view,eye,ctr,up);
+        }
         PT_B(0);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         PT_E(0);/* T5: sky replay moved to after the opaque pass (PT_B(6) below) */
 
+        if(pmode!=PM_TERM){
         glEnable(GL_CULL_FACE);glCullFace(GL_BACK);/* T7: opaque culling; refl flips to FRONT */
         PT_B(1);
         if(tg_water){
@@ -871,7 +957,7 @@ int main(int argc,char**argv){
 
         glUseProgram(sceneP);
         glUniformMatrix4fv(s_p,1,GL_FALSE,proj);glUniformMatrix4fv(s_v,1,GL_FALSE,view);
-        glUniform3f(s_c,eye[0],eye[1],eye[2]);glUniform1f(s_t,t);glUniform1f(s_sel,(float)sel);
+        glUniform3f(s_c,eye[0],eye[1],eye[2]);glUniform1f(s_t,t);glUniform1f(s_sel,(pmode==PM_DESK)?(float)sel:-1.0f);
         /* scene materials reflect the silhouetted env; sky/water keep the clean one */
         glBindTexture(GL_TEXTURE_CUBE_MAP,envTexS);
         glUniform1f(s_refl,1.0f);
@@ -954,10 +1040,11 @@ int main(int argc,char**argv){
             glDrawArrays(GL_TRIANGLE_STRIP,0,4);}
         PT_E(4);
         PT_B(5);
-        ui_draw(proj,view,lblP);
+        if(pmode==PM_DESK) ui_draw(proj,view,lblP);
         PT_E(5);
         }
-        if(term_test) termdraw_draw(proj,view,mono()-t0);
+        }
+        if(pmode==PM_TERM) termdraw_draw(proj,view,mono()-t0);
         /* T3: no blit - FB 0 (the surface) already holds the finished frame.
            Present-time state cleanup as the blit used to do. */
         glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);

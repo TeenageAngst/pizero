@@ -1,6 +1,6 @@
 /*
  * ui.h - in-scene keyboard-driven UI for the Y2K desktop.
- * States: 0=scene, 1=music window, 2=mail inbox, 3=mail view, 4=terminal.
+ * States: 0=scene, 1=music window, 2=mail inbox, 3=mail view.
  * Esc closes/backs out everywhere; every panel shows its own key hints.
  * Text = Consolas atlas (font_data.h) drawn as cutout quads; panels = flat quads.
  */
@@ -18,7 +18,6 @@ static const char* mbox[3][5]={
     {"the marble orb is live on the tv.","arrows pick. enter opens.","esc closes.","- grid"},
     {"saw the new desktop tonight.","the copper sphere is very shiny.","good work. - mom"},
     {"reflection pass skipped 4 meshes.","you are welcome. - orb daemon"}};
-static char tbuf[18][77]; static int trow=0,tcol=0;
 
 static GLuint ui_prog=0, ui_font=0, ui_vbo=0;
 static int ui_lblU=0, ui_colU=0, ui_pU=0, ui_vU=0;
@@ -87,44 +86,7 @@ static void ui_panel(float x0,float y0,float x1,float y1,float z,
     ui_quad(x0+0.04f,y0+0.04f,x1-0.04f,y1-0.04f,z+0.01f,r*0.10f,g*0.12f,b*0.20f,vb,vi);
     ui_flush(proj,view,vi,r*0.10f,g*0.12f,b*0.20f,ui_prog,vb);
 }
-/* A2: tbuf is [18][77] and sits among other file-scope globals. The old
-   ui_term_put wrote tbuf[trow][tcol++] BEFORE the trow>=18 scroll check, so a
-   printable char on the last row wrapped trow to 18 and wrote past tbuf into
-   whatever follows it in BSS. Scroll first, then write. */
-static void ui_term_scroll(void){
-    if(trow<18)return;
-    for(int i=1;i<18;i++)for(int j=0;j<76;j++)tbuf[i-1][j]=tbuf[i][j];
-    trow=17;for(int j=0;j<76;j++)tbuf[17][j]=' ';
-}
-static void ui_term_put(char c){
-    if(c=='\n'){trow++;tcol=0;ui_term_scroll();}
-    else if(c=='\b'){if(tcol>0)tcol--;}
-    else if((unsigned char)c>=32&&(unsigned char)c<=126){
-        if(tcol>=76){trow++;tcol=0;}
-        ui_term_scroll();/* clamp BEFORE the write - this ordering was the bug */
-        if(trow>=0&&trow<18&&tcol>=0&&tcol<77)tbuf[trow][tcol++]=c;
-    }
-}
-static char ui_keychar(int code){
-    switch(code){
-    case KEY_A:return 'a';case KEY_B:return 'b';case KEY_C:return 'c';case KEY_D:return 'd';
-    case KEY_E:return 'e';case KEY_F:return 'f';case KEY_G:return 'g';case KEY_H:return 'h';
-    case KEY_I:return 'i';case KEY_J:return 'j';case KEY_K:return 'k';case KEY_L:return 'l';
-    case KEY_M:return 'm';case KEY_N:return 'n';case KEY_O:return 'o';case KEY_P:return 'p';
-    case KEY_Q:return 'q';case KEY_R:return 'r';case KEY_S:return 's';case KEY_T:return 't';
-    case KEY_U:return 'u';case KEY_V:return 'v';case KEY_W:return 'w';case KEY_X:return 'x';
-    case KEY_Y:return 'y';case KEY_Z:return 'z';
-    case KEY_1:return '1';case KEY_2:return '2';case KEY_3:return '3';case KEY_4:return '4';
-    case KEY_5:return '5';case KEY_6:return '6';case KEY_7:return '7';case KEY_8:return '8';
-    case KEY_9:return '9';case KEY_0:return '0';
-    case KEY_SPACE:return ' ';case KEY_MINUS:return '-';case KEY_EQUAL:return '=';
-    case KEY_LEFTBRACE:return '[';case KEY_RIGHTBRACE:return ']';case KEY_SEMICOLON:return ';';
-    case KEY_APOSTROPHE:return '\'';case KEY_GRAVE:return '`';case KEY_BACKSLASH:return '\\';
-    case KEY_COMMA:return ',';case KEY_DOT:return '.';case KEY_SLASH:return '/';
-    }
-    return 0;
-}
-static void ui_force(int u){ui_state=u;}
+static void ui_force(int u){ui_state=(u>=0&&u<=3)?u:0;}
 static void ui_init(void){
     /* flat-color panel program */
     const char*vs="attribute vec3 aPos;uniform mat4 uProj,uView;"
@@ -163,8 +125,10 @@ static void ui_key(int code,int value,int*sel){
     if(ui_state==0){
         if(code==KEY_LEFT)*sel=(*sel+2)%3;
         else if(code==KEY_RIGHT)*sel=(*sel+1)%3;
-        else if(code==KEY_ENTER||code==KEY_SPACE)
-            ui_state=(*sel==0)?1:((*sel==1)?2:4);
+        else if(code==KEY_ENTER||code==KEY_SPACE){
+            if(*sel==0)ui_state=1;
+            else if(*sel==1)ui_state=2;
+        }
         return;
     }
     if(code==KEY_ESC){ui_state=0;return;}
@@ -183,12 +147,6 @@ static void ui_key(int code,int value,int*sel){
     }
     if(ui_state==3){
         if(code==KEY_ENTER||code==KEY_BACKSPACE)mv_msg=-1;
-        return;
-    }
-    if(ui_state==4){
-        if(code==KEY_ENTER)ui_term_put('\n');
-        else if(code==KEY_BACKSPACE)ui_term_put('\b');
-        else{char c=ui_keychar(code);if(c)ui_term_put(c);}
         return;
     }
 }
@@ -245,20 +203,6 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
         }
         ty-=0.2f;
         ui_text("ENTER/BACKSPACE BACK   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
-        return;
-    }
-    if(ui_state==4){
-        ui_text("TERMINAL  /bin/sh",tx,ty,sc*1.4f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
-        float y0=ty-0.3f;ty=y0;
-        for(int i=0;i<16;i++){
-            tbuf[i][76]=0;
-            ui_text(tbuf[i],tx,ty,sc*0.9f,0.75f,0.85f,0.8f,proj,view,vb,&vi,lblP);
-            ty-=0.19f;
-        }
-        int cr=trow>15?15:trow;
-        ui_text("_",tx+tcol*FONT_CW*0.62f*sc*0.9f,y0-cr*0.19f,
-                sc*0.9f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
-        ui_text("TYPE TO ECHO   ESC CLOSE (pty shell: stage 2)",tx,py+0.35f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
         return;
     }
 }
