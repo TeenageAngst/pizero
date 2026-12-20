@@ -18,6 +18,7 @@ static char mtracks[24][48]; static int ntracks=0;
 
 static WgApp wg;
 static int wg_sel=0, wg_top=0;
+static KmState ui_km;
 
 static GLuint ui_prog=0, ui_font=0, ui_vbo=0;
 static int ui_lblU=0, ui_colU=0, ui_pU=0, ui_vU=0;
@@ -102,7 +103,7 @@ static const char *ui_peer_label(const WgPeer*p){
     wg_short_key(p->pubkey,buf,sizeof buf);
     return buf;
 }
-static void ui_force(int u){ui_state=(u>=0&&u<=3)?u:0;}
+static void ui_force(int u){ui_state=(u>=0&&u<=4)?u:0;}
 static void ui_tick(double now){
     wg.refresh_enabled=(ui_state==2||ui_state==3)?1:0;
     if((ui_state>=2&&ui_state<=4)||wg_is_busy(&wg)) wg_tick(&wg,now);
@@ -156,9 +157,48 @@ static void ui_init(void){
     }else if(ui_state==3){
         wg_open(&wg);
         if(wg.model.npeers==0)ui_state=2;
+    }else if(ui_state==4){
+        wg_open(&wg);
+        if(wg_editor_open(&wg)){ui_state=4;km_init(&ui_km);}
+        else ui_state=2;
     }
 }
+static void ui_editor_key(int code,int value){
+    KmEvent e=km_translate(&ui_km,code,value);
+    if(wg_is_busy(&wg))return;
+    if(e.kind==KM_NONE)return;
+    if(e.kind==KM_KEY&&e.key==KM_K_ESCAPE&&!(e.mods&(KM_MOD_CTRL|KM_MOD_ALT))){
+        if(wg_ed_escape(&wg.ed)){wg_editor_close(&wg);ui_state=2;}
+        return;
+    }
+    wg_ed_clear_armed(&wg.ed);
+    if(e.mods&(KM_MOD_CTRL|KM_MOD_ALT)){
+        if(e.kind==KM_CHAR&&(e.mods&KM_MOD_CTRL)&&!(e.mods&KM_MOD_ALT)&&(e.ch=='s'||e.ch=='S'))
+            wg_editor_save(&wg);
+        return;
+    }
+    if(e.kind==KM_CHAR){
+        wg_ed_insert(&wg.ed,(char)e.ch);
+    }else if(e.kind==KM_KEY){
+        switch(e.key){
+        case KM_K_ENTER: wg_ed_newline(&wg.ed); break;
+        case KM_K_BACKSPACE: wg_ed_backspace(&wg.ed); break;
+        case KM_K_DEL: wg_ed_delete(&wg.ed); break;
+        case KM_K_LEFT: wg_ed_move(&wg.ed,WG_ED_LEFT,10); break;
+        case KM_K_RIGHT: wg_ed_move(&wg.ed,WG_ED_RIGHT,10); break;
+        case KM_K_UP: wg_ed_move(&wg.ed,WG_ED_UP,10); break;
+        case KM_K_DOWN: wg_ed_move(&wg.ed,WG_ED_DOWN,10); break;
+        case KM_K_HOME: wg_ed_move(&wg.ed,WG_ED_HOME,10); break;
+        case KM_K_END: wg_ed_move(&wg.ed,WG_ED_END,10); break;
+        case KM_K_PGUP: wg_ed_move(&wg.ed,WG_ED_PGUP,10); break;
+        case KM_K_PGDN: wg_ed_move(&wg.ed,WG_ED_PGDN,10); break;
+        default: break;
+        }
+    }
+    wg_ed_fit(&wg.ed,10,80);
+}
 static void ui_key(int code,int value,int*sel){
+    if(ui_state==4){ui_editor_key(code,value);return;}
     if(!value)return;
     if(ui_state==0){
         if(code==KEY_LEFT)*sel=(*sel+2)%3;
@@ -191,6 +231,10 @@ static void ui_key(int code,int value,int*sel){
         if(code==KEY_ESC){ui_state=0;return;}
         if(code==KEY_ENTER){if(n>0)ui_state=3;return;}
         if(code==KEY_T){wg_toggle(&wg);return;}
+        if(code==KEY_E){
+            if(wg_editor_open(&wg)){ui_state=4;km_init(&ui_km);}
+            return;
+        }
         return;
     }
     if(ui_state==3){
@@ -284,7 +328,7 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
                     wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f,
                     proj,view,vb,&vi,lblP);
         }
-        ui_text("UP/DN PEER  ENTER DETAILS  T TOGGLE  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        ui_text("UP/DN PEER  ENTER DETAILS  T TOGGLE  E EDIT  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
         return;
     }
     if(ui_state==3){
@@ -334,6 +378,67 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
             y-=0.26f;
         }
         ui_text("ENTER/BACKSPACE BACK   ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        return;
+    }
+    if(ui_state==4){
+        snprintf(line,sizeof line,"EDIT %s%s",WG_CONF_FILE,wg.ed.dirty?" *":"");
+        ui_text(line,tx,ty,sc*1.3f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        const char*sw=wg_state_word(&wg);
+        if(sw&&sw[0])
+            ui_text(sw,px+pw-0.25f-ui_w(sw,sc*0.9f),ty,sc*0.9f,1.0f,0.85f,0.55f,proj,view,vb,&vi,lblP);
+        wg_ed_fit(&wg.ed,10,80);
+        const float row0=ty-0.40f,rowstep=0.25f,adv=FONT_CW*0.62f*sc,chh=FONT_CH*sc;
+        int caret_col=-1;
+        if(wg.ed.cy>=wg.ed.top&&wg.ed.cy<wg.ed.top+10&&wg.ed.cx>=wg.ed.left&&wg.ed.cx<wg.ed.left+80)
+            caret_col=wg.ed.cx-wg.ed.left;
+        char tmp[96];
+        for(int r=0;r<10;r++){
+            int li=wg.ed.top+r;
+            if(li>=wg.ed.nlines)break;
+            int len=wg.ed.len[li];
+            if(wg.ed.left>=len)continue;
+            int nvis=len-wg.ed.left;
+            if(nvis>80)nvis=80;
+            float row_y=row0-(float)r*rowstep;
+            int cc=(li==wg.ed.cy)?caret_col:-1;
+            if(cc>=0&&cc<nvis){
+                if(cc>0){
+                    memcpy(tmp,wg.ed.line[li]+wg.ed.left,(size_t)cc);
+                    tmp[cc]='\0';
+                    ui_text(tmp,tx,row_y,sc,0.85f,0.9f,0.95f,proj,view,vb,&vi,lblP);
+                }
+                if(cc+1<nvis){
+                    int k=nvis-cc-1;
+                    memcpy(tmp,wg.ed.line[li]+wg.ed.left+cc+1,(size_t)k);
+                    tmp[k]='\0';
+                    ui_text(tmp,tx+(float)(cc+1)*adv,row_y,sc,0.85f,0.9f,0.95f,proj,view,vb,&vi,lblP);
+                }
+            }else{
+                memcpy(tmp,wg.ed.line[li]+wg.ed.left,(size_t)nvis);
+                tmp[nvis]='\0';
+                ui_text(tmp,tx,row_y,sc,0.85f,0.9f,0.95f,proj,view,vb,&vi,lblP);
+            }
+        }
+        if(caret_col>=0){
+            int cr=wg.ed.cy-wg.ed.top;
+            float row_y=row0-(float)cr*rowstep;
+            float cx0=tx+(float)caret_col*adv;
+            ui_quad(cx0,row_y-chh,cx0+adv,row_y,ui_z-0.005f,1.0f,0.85f,0.4f,vb,&vi);
+            ui_flush(proj,view,&vi,1.0f,0.85f,0.4f,ui_prog,vb);
+            if(wg.ed.cx<wg.ed.len[wg.ed.cy]){
+                char g[2]={wg.ed.line[wg.ed.cy][wg.ed.cx],'\0'};
+                ui_text(g,cx0,row_y,sc,0.08f,0.08f,0.12f,proj,view,vb,&vi,lblP);
+            }
+        }
+        if(wg.ed.discard_armed){
+            ui_text("UNSAVED - ESC AGAIN TO DISCARD",tx,0.90f,sc*0.9f,1.0f,0.45f,0.4f,proj,view,vb,&vi,lblP);
+        }else if(wg.status[0]){
+            snprintf(line,sizeof line,"%.78s",wg.status);
+            ui_text(line,tx,0.90f,sc*0.9f,
+                    wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f,
+                    proj,view,vb,&vi,lblP);
+        }
+        ui_text("TYPE  ENTER  PGUP/PGDN  CTRL+S SAVE  ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
         return;
     }
 }
