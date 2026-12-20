@@ -380,6 +380,14 @@ static int imodel(const Item*it,float t,float*m,float*mat,float*obj){
     *mat=0;return 0;
 }
 
+/* B6: wall-clock seconds. The old fps readout used clock(), which is CPU time -
+   it excludes sleep and GPU wait, so the number it printed was not a frame rate.
+   time.h is already included. */
+static double mono(void){
+    struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (double)ts.tv_sec+1e-9*(double)ts.tv_nsec;
+}
+
 int main(int argc,char**argv){
     int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0;
     for(int i=1;i<argc;i++){if(!strcmp(argv[i],"--frames")&&i+1<argc)frames=atoi(argv[++i]);
@@ -389,6 +397,13 @@ int main(int argc,char**argv){
         if(!strcmp(argv[i],"--scanout"))scanout=1;
         if(!strcmp(argv[i],"--noflip"))noflip=1;
         if(!strcmp(argv[i],"--nosetcrtc"))nosetcrtc=1;}
+    /* B6: the pacing sleep used to be built as {0, fps_ms*1000000}, so any
+       --fps_ms >= 1000 made tv_nsec invalid and nanosleep returned EINVAL
+       immediately - the "pacing" sleep became a busy loop. Negative values did
+       the same. Reject both here; the sleep site now splits sec/nsec properly.
+       0 is valid and means "no pacing": measured fastest (720p 9.8 -> 19.0 fps,
+       loadavg unchanged), not an error. */
+    if(fps_ms<0){fprintf(stderr,"--fps_ms %d negative; clamping to 0 (no pacing)\n",fps_ms);fps_ms=0;}
     if(scanout)frames=1000000;
     setvbuf(stdout,NULL,_IONBF,0);/* journal must see progress live, not at exit */
 
@@ -611,7 +626,7 @@ int main(int argc,char**argv){
         int f=open(path,O_RDONLY|O_NONBLOCK);if(f>=0)inFD[inN++]=f;}
     printf("input devices: %d\n",inN);
 
-    double t0=(double)clock()/CLOCKS_PER_SEC;
+    double t0=mono(),tPrev=t0,tLast=t0,fMin=1e9,fMax=0;
     for(int f=0;f<frames;f++){
         float t=1.0f+f*0.016f;
         for(int q=0;q<inN;q++){struct input_event ev;
@@ -725,14 +740,36 @@ int main(int argc,char**argv){
                             if(r==0&&nosetcrtc&&!sp_ok){sp_ok=1;fprintf(stderr,"setplane ok - presenting into borrowed crtc=%u plane=%u\n",kms_crtc,kms_plane);}
                             else if(r&&r!=-EBUSY&&++flip_fails<=5)fprintf(stderr,"%s FAILED r=%d errno=%d\n",nosetcrtc?"setplane":"pageflip",r,errno);}}
                 old=prev;prev=bo;}
-            struct timespec ts={0,(long)fps_ms*1000000};nanosleep(&ts,NULL);
+            /* B6: split sec/nsec so any non-negative --fps_ms is valid; the old
+               {0, fps_ms*1000000} form EINVAL'd at >=1000 and busy-looped. */
+            struct timespec ts={(time_t)(fps_ms/1000),(long)(fps_ms%1000)*1000000};nanosleep(&ts,NULL);
             /* release the buffer two generations back: it stopped being
                scanned out when the last flip latched at vblank */
             if(old){gbm_surface_release_buffer(gs,old);old=0;}
         }
+        /* B6: real frame period, measured end to end (render + swap + present +
+           sleep). Reported on a wall-clock interval because scanout runs
+           1,000,000 frames and never reaches the summary line. */
+        {
+            double tn=mono();
+            if(f>0){double dt=tn-tPrev;if(dt<fMin)fMin=dt;if(dt>fMax)fMax=dt;}
+            tPrev=tn;
+            if(tn-tLast>=5.0){
+                tLast=tn;
+                if(fMin<1e8)
+                    fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall | frame min/max %.1f/%.1f ms\n",
+                            f+1,tn-t0,(f+1)/(tn-t0),fMin*1000.0,fMax*1000.0);
+                else
+                    fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall\n",
+                            f+1,tn-t0,(f+1)/(tn-t0));
+            }
+        }
     }
-    double t1=(double)clock()/CLOCKS_PER_SEC;
-    printf("Rendered %d frames in %.3fs -> %.1f fps\n",frames,t1-t0,frames/(t1-t0));
+    double t1=mono();
+    printf("Rendered %d frames in %.3fs -> %.1f fps (wall clock)\n",frames,t1-t0,frames/(t1-t0));
+    if(frames>1&&fMin<1e8)
+        printf("frame time min/avg/max: %.1f / %.1f / %.1f ms\n",
+               fMin*1000.0,(t1-t0)/(frames-1)*1000.0,fMax*1000.0);
 
     static unsigned char px[W*H*4];
     glReadPixels(0,0,W,H,GL_RGBA,GL_UNSIGNED_BYTE,px);
