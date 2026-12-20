@@ -33,12 +33,16 @@ questions. This README is the map.
 
 ```sh
 cd ~/src
-gcc -I/usr/include/libdrm -DW=1920 -DH=1080 scene.c \
+gcc -O2 -ffast-math -I/usr/include/libdrm -DW=1280 -DH=720 scene.c \
     -o /usr/local/bin/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm
 ```
 
 `-DW`/`-DH` default to 640x360 — **always pass them** (a mismatched build
-fails SetCrtc with ENOSPC or presents wrong-sized planes).
+fails SetCrtc with ENOSPC or presents wrong-sized planes). The deployed
+service renders 1280x720 and the plane scales it onto the live 1080p CRTC
+(see `y2k-desktop.service`). `-O2 -ffast-math` is the Phase-7 build line
+(measured: GPU-bound, -O0 vs -O2 delta was 0 at baseline; kept -O2 as the
+conventional default).
 
 ## Run / manage
 

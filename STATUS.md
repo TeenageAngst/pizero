@@ -1,5 +1,7 @@
 # Pi Zero W Y2K Desktop — Pause State (2026-12-19 ~23:20 EST)
 
+> **UPDATE 2026-12-20 — Phase 7 (speed + input lag) complete.** Deployed binary is now built from scene.c at the Phase-7 HEAD with `gcc -O2 -ffast-math -DW=1280 -DH=720`. Scanout went 19.6 → ~30 fps sustained (2-vblank cadence on the 60 Hz panel: frame avg 33.3 ms, p95 33.4 ms) at 720p→1080p plane scaling, with measured input latency (avg/p95, logged by the binary every 120 frames) instead of guessed. CPU per frame halved by the T10 spiral draw-call merge (8.2→4.4 ms). Full per-step results, verdicts, and reverted experiments: `PERF_PLAN.md` (results table + notes). The historical notes below describe the pre-Phase-7 state and remain accurate for the DRM root causes.
+
 ## Status: WORKING (first desktop this Pi has ever shown)
 
 Service `y2k-desktop` runs scene720 in borrow-and-present mode; the Y2K scene
