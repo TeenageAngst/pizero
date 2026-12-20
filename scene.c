@@ -448,6 +448,9 @@ int main(int argc,char**argv){
     printf("GL_RENDERER = %s\n",glGetString(GL_RENDERER));
 
     uint32_t kms_crtc=0,kms_conn=0,kms_plane=0;drmModeModeInfo kms_mode={0};int kms_set=0,kms_fails=0,flip_fails=0,sp_ok=0;
+    /* Destination size for SetPlane. Defaults to the render size; on the borrow
+       path it is overwritten with the CRTC's ACTIVE mode (see below). */
+    uint32_t present_w=(uint32_t)W,present_h=(uint32_t)H;
     if(scanout){
         drmModeRes*res=drmModeGetResources(fd);
         if(res){for(int c=0;c<res->count_connectors&&!kms_conn;c++){
@@ -480,7 +483,27 @@ int main(int argc,char**argv){
                 if(pl){if(pl->crtc_id==kms_crtc)kms_plane=pr->planes[pi];drmModeFreePlane(pl);}}
             drmModeFreePlaneResources(pr);}
             if(!kms_plane){fprintf(stderr,"fliponly: no plane bound to crtc=%u - exiting for systemd retry\n",kms_crtc);exit(1);}
-            fprintf(stderr,"fliponly: primary plane=%u on crtc=%u\n",kms_plane,kms_crtc);}
+            fprintf(stderr,"fliponly: primary plane=%u on crtc=%u\n",kms_plane,kms_crtc);
+            /* Ruling: on the borrow path the CRTC is still running fbcon's mode,
+               which is NOT necessarily W x H. kms_mode above was picked by matching
+               W x H against the connector's mode LIST, so a 720p build on a 1080p
+               panel selects the connector's 1280x720 entry, not the live 1920x1080.
+               Using kms_mode (or W,H) as crtc_w/h would present a 720p box in the
+               corner of a 1080p screen instead of scaling to fill it. The
+               destination size must be the CRTC's ACTIVE mode. */
+            {
+                drmModeCrtc*cur=drmModeGetCrtc(fd,kms_crtc);
+                if(cur){
+                    if(cur->width&&cur->height){present_w=cur->width;present_h=cur->height;}
+                    fprintf(stderr,"borrow: crtc=%u active %ux%u, render %ux%u -> %s\n",
+                            kms_crtc,cur->width,cur->height,W,H,
+                            (present_w!=(uint32_t)W||present_h!=(uint32_t)H)?"PLANE SCALES":"1:1");
+                } else
+                    fprintf(stderr,"borrow: drmModeGetCrtc(%u) failed errno=%d - falling back to render size %ux%u\n",
+                            kms_crtc,errno,W,H);
+                drmModeFreeCrtc(cur);
+            }
+        }
     }
 
     GLuint skyP=linkP(SKY_VS,SKY_FS),sceneP=linkP(SCENE_VS,SCENE_FS),waterP=linkP(WATER_VS,WATER_FS),lblP=linkP(LBL_VS,LBL_FS);
@@ -692,7 +715,13 @@ int main(int argc,char**argv){
                         else if(++kms_fails<=5||kms_fails%100==0)
                             fprintf(stderr,"setcrtc FAILED r=%d errno=%d conn=%u crtc=%u %ux%u\n",r,errno,kms_conn,kms_crtc,kms_mode.hdisplay,kms_mode.vdisplay);
                         if(kms_fails>=20){fprintf(stderr,"setcrtc failing persistently - exiting for systemd retry\n");exit(1);}}}
-                      else if(!noflip){int r=nosetcrtc?drmModeSetPlane(fd,kms_plane,kms_crtc,fb,0,0,0,W,H,0,0,(uint32_t)W<<16,(uint32_t)H<<16):drmModePageFlip(fd,kms_crtc,fb,0,NULL);
+                      else if(!noflip){/* SetPlane: crtc_w/h (present_w/h) are the DESTINATION
+                          size on the CRTC, src_w/h are the SOURCE (framebuffer) size in 16.16.
+                          present_w/h come from the CRTC's ACTIVE mode on the borrow path, so a
+                          720p build scales up to fill a 1080p panel instead of landing as a
+                          1280x720 box in the corner. Identical to the old W,H behaviour when
+                          the render size equals the active mode. */
+                          int r=nosetcrtc?drmModeSetPlane(fd,kms_plane,kms_crtc,fb,0,0,0,present_w,present_h,0,0,(uint32_t)W<<16,(uint32_t)H<<16):drmModePageFlip(fd,kms_crtc,fb,0,NULL);
                             if(r==0&&nosetcrtc&&!sp_ok){sp_ok=1;fprintf(stderr,"setplane ok - presenting into borrowed crtc=%u plane=%u\n",kms_crtc,kms_plane);}
                             else if(r&&r!=-EBUSY&&++flip_fails<=5)fprintf(stderr,"%s FAILED r=%d errno=%d\n",nosetcrtc?"setplane":"pageflip",r,errno);}}
                 old=prev;prev=bo;}
