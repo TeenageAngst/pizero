@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -546,6 +547,33 @@ static int prn[NPASS];
 /* T2: pass toggles (measurement only): 1 = draw, 0 = skip */
 static int tg_sky=1,tg_water=1,tg_refl=1,tg_ui=1,tg_grade=1;/* T3: tg_blit retired with the blit */
 
+/* App-mode live pacing: block until a key arrives (or timeout), so idle app
+   frames cost a 10 ms poll instead of a full render+present spin. */
+static void ui_input_wait(int *fds,int n,int timeout_ms){
+    struct pollfd pf[8];
+    if(timeout_ms<1)timeout_ms=1;
+    if(n>8)n=8;
+    for(int i=0;i<n;i++){pf[i].fd=fds[i];pf[i].events=POLLIN;pf[i].revents=0;}
+    poll(pf,n,timeout_ms);
+}
+/* UI-visible snapshot for redraw-on-demand (peer detail / editor states).
+   Zeroed first so padding stays deterministic for memcmp. */
+typedef struct {
+    int ui_state,wg_sel,wg_top,up,act,status_err;
+    char status[160];
+    WgModel model;
+    WgEditor ed;
+    long long sec;
+} UiSnap;
+static void ui_snap_take(UiSnap *s,long long sec){
+    memset(s,0,sizeof *s);
+    s->ui_state=ui_state;s->wg_sel=wg_sel;s->wg_top=wg_top;
+    s->up=wg.up;s->act=(int)wg.act;s->status_err=wg.status_err;
+    snprintf(s->status,sizeof s->status,"%s",wg.status);
+    s->model=wg.model;s->ed=wg.ed;s->sec=sec;
+}
+static int ui_snap_eq(const UiSnap *a,const UiSnap *b){return memcmp(a,b,sizeof *a)==0;}
+
 int main(int argc,char**argv){
     int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0,serial=0,pass_time=0,term_test=0;
     double tfix=-1.0;/* T1: >=0 pins animation time t (deterministic A/B captures) */
@@ -870,12 +898,18 @@ int main(int argc,char**argv){
     /* T1 rings: frame wall time, derived CPU, swap, setplane, sleep */
     static double frt[NRING],fcpu[NRING],fswap[NRING],fsetp[NRING],fslep[NRING];
     int rn=0,verdict_done=0;
+    /* app-mode live pacing state */
+    static UiSnap last_snap;
+    static int last_valid=0;
+    static double next_draw=0;
+    long rframes=0;/* rendered frames (skip iterations excluded from perf) */
     for(int f=0;f<frames;f++){
         /* T1: wall-clock animation time. The old 1+f*0.016 tied scene speed to
            frame rate (0.32x at 19 fps); now real-time regardless of fps.
            --tfix F pins t=F for deterministic visual A/B captures. */
         float t=(tfix>=0.0)?(float)tfix:(1.0f+(float)(mono()-t0));
         double tswap=0,tsp=0,tslp=0;/* T1: this frame's component times */
+        int had_input=0;/* any EV_KEY this iteration forces an app-mode draw */
         for(int q=0;q<inN;q++){struct input_event ev;
             while(read(inFD[q],&ev,sizeof(ev))==sizeof(ev)){
                 if(ev.type==EV_KEY){/* T9: remember the freshest key-press event time.
@@ -887,6 +921,7 @@ int main(int argc,char**argv){
                     if(ev.value==1&&now-et>=0.0&&now-et<2.0){evStamp=et;nStamp++;}
                     else if(ev.value==1)nStale++;}
                 if(ev.type==EV_KEY){
+                    had_input=1;
                     if(pmode==PM_TERM){
                         if(ev.value==1&&(ev.code==KEY_LEFTMETA||ev.code==KEY_RIGHTMETA))zoom_out_begin(eye,ctr,t);
                         else if(term_key(ev.code,ev.value))zoom_out_begin(eye,ctr,t);
@@ -922,11 +957,31 @@ int main(int argc,char**argv){
             }
             m_lookat(view,eye,ctr,up);
         }
+        /* live app-mode pacing: the panel redraws continuously (~30 fps, the EXIT
+           cone spins); detail/editor redraw only when the UI-visible snapshot
+           changes. Idle iterations poll input and skip the frame entirely.
+           Offscreen runs (scanout==0) always render every frame. */
+        int app=(pmode==PM_DESK&&ui_state>=2&&ui_state<=4);
+        if(scanout&&app){
+            int need=1,pto=10;
+            if(ui_state==2){
+                double nowm=mono();
+                if(last_valid&&last_snap.ui_state==2&&!had_input&&nowm<next_draw){
+                    need=0;
+                    pto=(int)((next_draw-nowm)*1000.0+0.999);
+                    if(pto<1)pto=1;
+                }
+            }else{
+                UiSnap cur;ui_snap_take(&cur,(long long)time(NULL));
+                if(!had_input&&last_valid&&ui_snap_eq(&cur,&last_snap))need=0;
+            }
+            if(!need){ui_input_wait(inFD,inN,pto);continue;}
+            if(ui_state==2)next_draw=mono()+1.0/30.0;
+        }
         PT_B(0);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
         /* full-screen app mode: WireGuard states 2-4 skip the 3D scene and draw
            the panel over a dark navy clear (like TERMINAL, but without the zoom) */
-        int app=(pmode==PM_DESK&&ui_state>=2&&ui_state<=4);
         if(app)glClearColor(0.02f,0.02f,0.05f,1.0f);
         else glClearColor(0,0,0,1);
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
@@ -1059,7 +1114,7 @@ int main(int argc,char**argv){
         /* T3: no blit - FB 0 (the surface) already holds the finished frame.
            Present-time state cleanup as the blit used to do. */
         glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);
-        if(f==0){GLenum e;int n=0;while((e=glGetError())!=GL_NO_ERROR&&n<8){printf("GLERR 0x%x\n",e);n++;}}
+        if(rframes==0){GLenum e;int n=0;while((e=glGetError())!=GL_NO_ERROR&&n<8){printf("GLERR 0x%x\n",e);n++;}}
         if(!scanout)glFinish();
         if(scanout){
             if(serial)glFinish();/* T1 --serial: serialize before present so runs are comparable */
@@ -1099,6 +1154,9 @@ int main(int argc,char**argv){
                scanned out when the last flip latched at vblank */
             if(old){gbm_surface_release_buffer(gs,old);old=0;}
         }
+        /* redraw-on-demand bookkeeping: remember what this frame drew */
+        if(app){ui_snap_take(&last_snap,(long long)time(NULL));last_valid=1;}
+        else last_valid=0;
         /* T9: latency sample = post-present wall time - press event time
            (both CLOCK_REALTIME - see rtmono) */
         if(evStamp>0){flirt[fli%128]=rtmono()-evStamp;fli++;evStamp=0;}
@@ -1108,9 +1166,10 @@ int main(int argc,char**argv){
            T1: samples pushed to rings; component avg/p95 + the present
            verdict print every NRING frames; perf line gains avg/p95. */
         {
+            rframes++;
             double tn=mono();
             double dt=tn-tPrev;tPrev=tn;
-            if(f>0){
+            if(rframes>1){
                 if(dt<fMin)fMin=dt;if(dt>fMax)fMax=dt;
                 frt[rn%NRING]=dt;fswap[rn%NRING]=tswap;fsetp[rn%NRING]=tsp;fslep[rn%NRING]=tslp;
                 fcpu[rn%NRING]=dt-tswap-tsp-tslp;rn++;
@@ -1157,19 +1216,19 @@ int main(int argc,char**argv){
                 if(fMin<1e8){
                     double mn,av,p9,mx;
                     ring_stat(frt,rn,&mn,&av,&p9,&mx);
-                    fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall | frame min/avg/p95/max %.1f/%.1f/%.1f/%.1f ms\n",
-                            f+1,tn-t0,(f+1)/(tn-t0),fMin*1000.0,av*1000,p9*1000,fMax*1000.0);
+                    fprintf(stderr,"perf %ld frames %.1fs = %.1f fps wall | frame min/avg/p95/max %.1f/%.1f/%.1f/%.1f ms\n",
+                            rframes,tn-t0,rframes/(tn-t0),fMin*1000.0,av*1000,p9*1000,fMax*1000.0);
                 }else
-                    fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall\n",
-                            f+1,tn-t0,(f+1)/(tn-t0));
+                    fprintf(stderr,"perf %ld frames %.1fs = %.1f fps wall\n",
+                            rframes,tn-t0,rframes/(tn-t0));
             }
         }
     }
     double t1=mono();
-    printf("Rendered %d frames in %.3fs -> %.1f fps (wall clock)\n",frames,t1-t0,frames/(t1-t0));
-    if(frames>1&&fMin<1e8)
+    printf("Rendered %ld frames in %.3fs -> %.1f fps (wall clock)\n",rframes,t1-t0,rframes/(t1-t0));
+    if(rframes>1&&fMin<1e8)
         printf("frame time min/avg/max: %.1f / %.1f / %.1f ms\n",
-               fMin*1000.0,(t1-t0)/(frames-1)*1000.0,fMax*1000.0);
+               fMin*1000.0,(t1-t0)/(rframes-1)*1000.0,fMax*1000.0);
 
     static unsigned char px[W*H*4];
     glReadPixels(0,0,W,H,GL_RGBA,GL_UNSIGNED_BYTE,px);
