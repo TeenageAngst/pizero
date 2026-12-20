@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Lock in the WireGuard app-mode panel from a 1280x720 P6 capture.
+"""Lock in the Y2K desktop UI states from 1280x720 P6 PPM captures.
 
-Usage: check_wg_ppm.py <file.ppm> <shot>
-Shots (calibrated against real captures, tests/wg_render_smoke.sh):
-  desktop  bare desktop (state 0): 3D scene visible
-  panel_q  full-screen panel, endpoint query not resolved yet (state 2)
-  panel    full-screen panel with the endpoint resolved to a real IP
-  confirm  panel with the Esc-confirm dialog (injected KEY_ESC)
+Usage: check_wg_ppm.py <file.ppm> <shot> [second.ppm]
+Shots (calibrated against confirmed captures on the Pi, see
+tests/wg_render_smoke.sh):
+  desktop    bare desktop (state 0): 3D sunset scene visible
+  music      MUSIC panel (state 1) over the dimmed 3D desktop
+  panel_q    WireGuard app panel, endpoint query unresolved (state 2)
+  panel      WireGuard app panel with the endpoint resolved to a real IP
+  panel_spin panel cone band must DIFFER between two --tfix captures
+             (needs second.ppm): the EXIT cone is animated
+  detail     peer detail view (state 3)
+  editor     raw config editor (state 4)
+  confirm    panel with the Esc-confirm dialog (injected KEY_ESC)
 
 Text is verified via ink density in label boxes (glyph coverage is stable
 even though the panel draws textured glyphs); geometry via the flat dark
@@ -82,11 +88,41 @@ def rightmost_ink(pixels, w, y0, y1, x1=1100, thr=150):
     return mx
 
 
+def scene_variety(pixels, w, x0, y0, x1, y1):
+    vals = [lum(pixels, w, x, y) for y in range(y0, y1) for x in range(x0, x1)]
+    m = sum(vals) / len(vals)
+    return (sum((a - m) ** 2 for a in vals) / len(vals)) ** 0.5
+
+
+def changed_pixels(a, w, b, x0, y0, x1, y1, tol=12):
+    n = 0
+    for y in range(y0, y1, 2):
+        for x in range(x0, x1, 2):
+            ia = (y * w + x) * 3
+            ib = (y * w + x) * 3
+            if (abs(a[ia] - b[ib]) + abs(a[ia + 1] - b[ib + 1])
+                    + abs(a[ia + 2] - b[ib + 2])) > tol:
+                n += 1
+    return n
+
+
 def check_desktop(w, h, p):
     assert (w, h) == (W, H), "resolution changed"
     # the 3D sunset scene: bright sky top, lit orb card center
     assert lum(p, w, 200, 60) > 60, "desktop sky missing"
     assert lum(p, w, 640, 330) > 30, "WireGuard orb card not visible"
+
+
+def check_music(w, h, p):
+    assert (w, h) == (W, H), "resolution changed"
+    # dimmed 3D desktop still visible around the panel (not the navy clear):
+    # corner is lit and the top strip is varied (sky gradient, not flat)
+    assert lum(p, w, 2, 2) > 20, "MUSIC corner too dark (navy clear?)"
+    assert scene_variety(p, w, 40, 20, 300, 90) > 5, "MUSIC backdrop flat"
+    # panel ink: title, track list, nav hint
+    assert ink_density(p, w, 130, 80, 700, 140) > 0.01, "MUSIC title missing"
+    assert ink_density(p, w, 130, 140, 700, 300) > 0.01, "track list missing"
+    assert ink_density(p, w, 130, 370, 900, 410) > 0.01, "MUSIC nav hint missing"
 
 
 def check_panel_base(w, h, p):
@@ -105,7 +141,7 @@ def check_panel_base(w, h, p):
 
 def check_panel_q(w, h, p):
     check_panel_base(w, h, p)
-    # first frame: "(unknown)" placeholder - short line
+    # first frame: "(unknown)"/"(querying...)" placeholder - short line
     r = rightmost_ink(p, w, 150, 200)
     assert r < 380, "endpoint line unexpectedly long (x=%d)" % r
 
@@ -119,6 +155,37 @@ def check_panel(w, h, p):
     assert ink_density(p, w, 80, 200, 900, 245) > 0.02, "public key line missing"
 
 
+def check_panel_spin(w, h, a, b):
+    # the cone band must differ between the two --tfix captures ...
+    d = changed_pixels(a, w, b, 60, 500, 300, 660)
+    assert d > 100, "EXIT cone did not animate (changed=%d)" % d
+    # ... while the title strip stays put (panel itself is stable)
+    d2 = changed_pixels(a, w, b, 80, 30, 1200, 120)
+    assert d2 == 0, "panel title strip changed between spins (d=%d)" % d2
+
+
+def check_detail(w, h, p):
+    check_panel_base_nocone(w, h, p)
+    # peer detail: label, field rows, back hint
+    assert ink_density(p, w, 80, 40, 400, 100) > 0.01, "detail title missing"
+    assert ink_density(p, w, 80, 110, 900, 440) > 0.01, "detail rows missing"
+    assert ink_density(p, w, 80, 655, 1100, 700) > 0.01, "detail back hint missing"
+
+
+def check_panel_base_nocone(w, h, p):
+    assert (w, h) == (W, H), "resolution changed"
+    for x, y in [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)]:
+        assert lum(p, w, x, y) < 60, "app mode shows scene at (%d,%d)" % (x, y)
+
+
+def check_editor(w, h, p):
+    check_panel_base_nocone(w, h, p)
+    # editor: title, config body, hint band
+    assert ink_density(p, w, 80, 40, 700, 90) > 0.02, "editor title missing"
+    assert ink_density(p, w, 80, 110, 900, 520) > 0.01, "editor body missing"
+    assert ink_density(p, w, 80, 660, 900, 700) > 0.01, "editor hint missing"
+
+
 def check_confirm(w, h, p):
     check_panel_base(w, h, p)
     # dialog replaces the bottom help band: "ENTER EXIT   ESC STAY" is
@@ -129,20 +196,34 @@ def check_confirm(w, h, p):
     assert ink_density(p, w, 80, 590, 800, 645) > 0.01, "confirm question missing"
 
 
-SHOTS = {
-    "desktop": check_desktop,
-    "panel_q": check_panel_q,
-    "panel": check_panel,
-    "confirm": check_confirm,
-}
-
-
 def main():
+    if len(sys.argv) == 4:
+        w, h, p = read_ppm(sys.argv[1])
+        w2, h2, p2 = read_ppm(sys.argv[3])
+        if (w, h) != (w2, h2):
+            raise SystemExit("capture sizes differ")
+        fn = {"panel_spin": check_panel_spin}.get(sys.argv[2])
+        if not fn:
+            raise SystemExit("shot %r takes a second.ppm" % sys.argv[2])
+        fn(w, h, p, p2)
+        print("ok: %s" % sys.argv[2])
+        return
     if len(sys.argv) != 3 or sys.argv[2] not in SHOTS:
-        raise SystemExit("usage: check_wg_ppm.py <ppm> <%s>" % "|".join(SHOTS))
+        raise SystemExit("usage: check_wg_ppm.py <ppm> <%s> [second.ppm]"
+                         % "|".join(SHOTS))
     w, h, p = read_ppm(sys.argv[1])
     SHOTS[sys.argv[2]](w, h, p)
     print("ok: %s" % sys.argv[2])
 
+
+SHOTS = {
+    "desktop": check_desktop,
+    "music": check_music,
+    "panel_q": check_panel_q,
+    "panel": check_panel,
+    "detail": check_detail,
+    "editor": check_editor,
+    "confirm": check_confirm,
+}
 
 main()

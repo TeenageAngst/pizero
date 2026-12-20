@@ -87,7 +87,7 @@ static void ui_rot3(float x,float y,float z,
     float x2= ct*x1-st*y1,    y2=st*x1+ct*y1, z2=z1;        /* tilt */
     o[0]=cp*x2+sp*z2; o[1]=y2; o[2]=-sp*x2+cp*z2;           /* precess */
 }
-/* low-poly shaded cone for the EXIT button: 20 side triangles, one draw call */
+/* low-poly shaded cone for the EXIT button: UI_CONE_SEG side triangles, one draw call */
 static void ui_cone(float cx,float by,float cz,float radius,float height,float ang,float r,float g,float b){
     const float lx=-0.60f,ly=0.50f,lz=0.35f;/* fixed side-top light: reads volume */
     const float ll=sqrtf(lx*lx+ly*ly+lz*lz);

@@ -140,9 +140,12 @@ shown so it can be edited verbatim).
 
 Offscreen renders: `scene.c --open 2` (panel), `--open 3` (peer detail),
 `--open 4` (editor) render the dark full-screen app view, with `--frames N
---fps_ms 5` (run as root to read the 0600 config). Render lock-in
-(`tests/wg_render_smoke.sh` + `tests/check_wg_ppm.py`) is pending the
-playtest confirmation.
+--fps_ms 5` (run as root to read the 0600 config). Render lock-in:
+`sudo sh tests/wg_render_smoke.sh` builds from source, captures desktop /
+MUSIC / panel (endpoint pending + resolved) / detail / editor / cone-spin
+pairs / Esc-confirm (KEY_ESC injected via `tests/key_inject.c`, fired 8 s in
+so the scene's input fds are open by then), and checks pixels with
+`tests/check_wg_ppm.py`.
 
 ## Health checks
 

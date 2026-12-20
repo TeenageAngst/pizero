@@ -982,7 +982,7 @@ int main(int argc,char**argv){
                 UiSnap cur;ui_snap_take(&cur,(long long)time(NULL));
                 if(!had_input&&last_valid&&ui_snap_eq(&cur,&last_snap))need=0;
             }
-            if(!need){ui_input_wait(inFD,inN,pto);continue;}
+            if(!need){ui_input_wait(inFD,inN,pto);tPrev=mono();continue;}
             if(ui_state==2)next_draw=mono()+1.0/30.0;
         }
         PT_B(0);
