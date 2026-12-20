@@ -132,6 +132,57 @@ static unsigned char*bake_env(int sil){
     return img;
 }
 
+/* T6: CPU-bake a cubemap from an equirect env image so fragment lookups
+   become hardware textureCube instead of per-pixel atan/asin. Same UV
+   formula as the shader's envS(), same row convention as bake_env (row 0 =
+   v=0 = bottom). Bilinear; U wraps, V clamps. Note: -ffast-math makes this
+   bake's float behavior build-dependent - note it in A/B comparisons. */
+static void eq_sample(const unsigned char*eq,int eqw,int eqh,float u,float v,unsigned char*out4){
+    float x=u*(float)eqw-0.5f,y=v*(float)eqh-0.5f;
+    int i0=(int)floorf(x),j0=(int)floorf(y);
+    float fx=x-(float)i0,fy=y-(float)j0;
+    i0%=eqw;if(i0<0)i0+=eqw;int i1=(i0+1)%eqw;
+    j0=j0<0?0:(j0>eqh-1?eqh-1:j0);int j1=j0+1>eqh-1?eqh-1:j0+1;
+    for(int c=0;c<4;c++){
+        float p00=eq[((size_t)j0*eqw+i0)*4+c],p10=eq[((size_t)j0*eqw+i1)*4+c];
+        float p01=eq[((size_t)j1*eqw+i0)*4+c],p11=eq[((size_t)j1*eqw+i1)*4+c];
+        float a=p00+(p10-p00)*fx,b=p01+(p11-p01)*fx;
+        out4[c]=(unsigned char)ccl(a+(b-a)*fy,0,255);
+    }
+}
+static void bake_cubemap(const unsigned char*eq,int eqw,int eqh,int face,GLuint*out){
+    static const GLenum FT[6]={GL_TEXTURE_CUBE_MAP_POSITIVE_X,GL_TEXTURE_CUBE_MAP_NEGATIVE_X,
+        GL_TEXTURE_CUBE_MAP_POSITIVE_Y,GL_TEXTURE_CUBE_MAP_NEGATIVE_Y,
+        GL_TEXTURE_CUBE_MAP_POSITIVE_Z,GL_TEXTURE_CUBE_MAP_NEGATIVE_Z};
+    unsigned char*fb=malloc((size_t)face*face*4);
+    glGenTextures(1,out);glBindTexture(GL_TEXTURE_CUBE_MAP,*out);
+    for(int f=0;f<6;f++){
+        for(int y=0;y<face;y++)for(int x=0;x<face;x++){
+            /* face-direction table per PERF_PLAN step 4 (GL cube-map convention) */
+            float s=2.0f*(x+0.5f)/face-1.0f,t=2.0f*(y+0.5f)/face-1.0f;
+            float dx,dy,dz;
+            switch(f){
+            case 0:dx= 1;dy=-t;dz=-s;break;
+            case 1:dx=-1;dy=-t;dz= s;break;
+            case 2:dx= s;dy= 1;dz= t;break;
+            case 3:dx= s;dy=-1;dz=-t;break;
+            case 4:dx= s;dy=-t;dz= 1;break;
+            default:dx=-s;dy=-t;dz=-1;break;
+            }
+            float il=1.0f/sqrtf(dx*dx+dy*dy+dz*dz);dx*=il;dy*=il;dz*=il;
+            float u=atan2f(dz,dx)/6.2831853f+0.5f;
+            float v=asin(ccl(dy,-1.0f,1.0f))/3.1415926f+0.5f;
+            eq_sample(eq,eqw,eqh,u,v,&fb[((size_t)y*face+x)*4]);
+        }
+        glTexImage2D(FT[f],0,GL_RGBA,face,face,0,GL_RGBA,GL_UNSIGNED_BYTE,fb);
+    }
+    free(fb);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+}
+
 static unsigned char*bake_marble(void){
     unsigned char*img=malloc(64*64*4);
     for(int j=0;j<64;j++)for(int i=0;i<64;i++){
@@ -280,9 +331,8 @@ static void m_mirror(float*o){o[1]=-o[1];o[5]=-o[5];o[9]=-o[9];o[13]=-o[13];}
     " return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}\n" \
     "float fbm(vec2 p){float a=0.5,s=0.0;for(int i=0;i<2;i++){s+=a*vnoise(p);p*=2.03;a*=0.5;}return s;}\n"
 #define ENVSAMP \
-    "uniform sampler2D uEnv;\n" \
-    "vec3 envS(vec3 r){vec2 uv=vec2(atan(r.z,r.x)/6.2831853+0.5,asin(clamp(r.y,-1.0,1.0))/3.1415926+0.5);\n" \
-    " return texture2D(uEnv,uv).rgb;}\n"
+    "uniform samplerCube uEnv;\n" \
+    "vec3 envS(vec3 r){return textureCube(uEnv,r).rgb;}\n"
 #define GRADE \
     "uniform float u_grade;\n" \
     "vec3 grade(vec3 c){float l=dot(c,vec3(0.299,0.587,0.114));c=mix(vec3(l),c,1.45);" \
@@ -589,18 +639,12 @@ int main(int argc,char**argv){
 
     unsigned char*envImg=bake_env(0);
     unsigned char*envImgS=bake_env(1);
+    /* T6: cubemap env (hardware textureCube) instead of equirect + per-pixel
+       atan/asin. 128 per face; LINEAR + CLAMP_TO_EDGE (GLES2 has no seamless
+       cube filtering - check face seams in reflections). */
     GLuint envTex,envTexS;
-    /* was glGenTextures(2,&envTex) - wrote two GLuints starting at &envTex, which
-       is only correct if the two locals happen to be adjacent in that order. */
-    glGenTextures(1,&envTex);glGenTextures(1,&envTexS);
-    for(int e=0;e<2;e++){
-        glBindTexture(GL_TEXTURE_2D,e?envTexS:envTex);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,ENVW,ENVH,0,GL_RGBA,GL_UNSIGNED_BYTE,e?envImgS:envImg);
-    }
+    bake_cubemap(envImg,ENVW,ENVH,128,&envTex);
+    bake_cubemap(envImgS,ENVW,ENVH,128,&envTexS);
     free(envImg);free(envImgS);
     GLuint marbleTex;glGenTextures(1,&marbleTex);glBindTexture(GL_TEXTURE_2D,marbleTex);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
@@ -694,7 +738,7 @@ int main(int argc,char**argv){
         glDisable(GL_DEPTH_TEST);
         glUseProgram(skyP);
         glUniform3f(su_f,fwd[0],fwd[1],fwd[2]);glUniform3f(su_r,rs[0],rs[1],rs[2]);glUniform3f(su_u,us[0],us[1],us[2]);
-        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,envTex);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_CUBE_MAP,envTex);
         glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
         glFinish();
@@ -751,7 +795,7 @@ int main(int argc,char**argv){
         glUseProgram(waterP);
         glUniformMatrix4fv(wu_p,1,GL_FALSE,proj);glUniformMatrix4fv(wu_v,1,GL_FALSE,view);
         glUniform1f(wu_t,t);glUniform3f(wu_c,eye[0],eye[1],eye[2]);
-        glBindTexture(GL_TEXTURE_2D,envTex);
+        glBindTexture(GL_TEXTURE_CUBE_MAP,envTex);
         glBindBuffer(GL_ARRAY_BUFFER,vbo[8]);
         glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,24,(void*)0);glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,24,(void*)(12));
         glEnableVertexAttribArray(1);glDrawArrays(GL_TRIANGLES,0,m_water.nv);
@@ -775,7 +819,7 @@ int main(int argc,char**argv){
         glUniformMatrix4fv(s_p,1,GL_FALSE,proj);glUniformMatrix4fv(s_v,1,GL_FALSE,view);
         glUniform3f(s_c,eye[0],eye[1],eye[2]);glUniform1f(s_t,t);glUniform1f(s_sel,(float)sel);
         /* scene materials reflect the silhouetted env; sky/water keep the clean one */
-        glBindTexture(GL_TEXTURE_2D,envTexS);
+        glBindTexture(GL_TEXTURE_CUBE_MAP,envTexS);
         glUniform1f(s_refl,1.0f);
         /* reflections: mirrored copies paint onto the water surface itself,
            so they bypass depth (real objects drawn after re-occlude them) */
