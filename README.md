@@ -14,7 +14,7 @@ questions. This README is the map.
 | Path | What |
 |---|---|
 | `scene.c` | The desktop. All-in-one renderer + KMS scanout presenter. |
-| `ui.h` | Label/UI helpers, desktop orb selection, MUSIC panel, WireGuard panel/peer detail/config editor. |
+| `ui.h` | Label/UI helpers, desktop orb selection, MUSIC panel, WireGuard app (panel/peer detail/config editor, batched text, EXIT cone, dark app mode). |
 | `wg.h` | Pure WireGuard domain logic: config/dump parsing, model merge, formatters, raw editor buffer. |
 | `wgctl.h` | POSIX WireGuard controller: toggle, refresh, atomic save/apply/rollback. |
 | `term.h` | PTY + libvterm terminal core (no GL): spawn as `carl`, output pump, evdev key translation. |
@@ -88,9 +88,21 @@ it with `python genfont.py` (needs Cascadia Mono alongside Consolas).
 
 Select **WIREGUARD** on the desktop (middle orb, formerly MAIL) and press Enter
 to open the tunnel panel for `wg0`. Up/Down selects a peer, Enter opens peer
-details, T toggles the tunnel persistently (`systemctl enable wg-quick@wg0` +
-`restart` to bring it UP; `systemctl disable --now wg-quick@wg0` to bring it
-DOWN), E opens the raw config editor, Esc closes the panel.
+details, the bottom **EXIT** item (or Esc) closes the panel, T toggles the
+tunnel persistently (`systemctl enable wg-quick@wg0` + `restart` to bring it
+UP; `systemctl disable --now wg-quick@wg0` to bring it DOWN), E opens the raw
+config editor. Hint line: `UP/DN SELECT  ENTER OPEN  T TOGGLE  E EDIT  ESC
+CLOSE`.
+
+**Full-screen app mode:** while the app is open (panel, peer detail, or
+editor) the 3D desktop scene is paused and the app is drawn over a dark navy
+backdrop; Esc/EXIT returns to the desktop, which resumes where wall-clock time
+says it should be. The main panel's EXIT button is a gently spinning mint-green
+cone, selectable with Up/Down after the last peer (with no peers it is the only
+item) and it stays selected across refreshes. All UI text is batched into one
+draw call per frame; the panel redraws continuously (~30 fps, so the cone
+spins) while peer detail and the editor redraw on demand (input, status
+changes, the 2 s refresh, or the clock second) and idle on a short input poll.
 
 The panel shows tunnel state (UP/DOWN/transitioning), interface address/port,
 server public key, and peers (name from the first `#`/`;` comment in each
@@ -123,8 +135,10 @@ shown so it can be edited verbatim).
   mode 0600. Only one external command runs at a time.
 
 Offscreen renders: `scene.c --open 2` (panel), `--open 3` (peer detail),
-`--open 4` (editor), with `--frames N --fps_ms 5` (run as root to read the
-0600 config).
+`--open 4` (editor) render the dark full-screen app view, with `--frames N
+--fps_ms 5` (run as root to read the 0600 config). Render lock-in
+(`tests/wg_render_smoke.sh` + `tests/check_wg_ppm.py`) is pending the
+playtest confirmation.
 
 ## Health checks
 
