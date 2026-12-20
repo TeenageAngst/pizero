@@ -700,6 +700,19 @@ int main(int argc,char**argv){
         glBufferData(GL_ARRAY_BUFFER,meshes[i]->nv*6*sizeof(float),meshes[i]->v,GL_STATIC_DRAW);
         glGenBuffers(1,&ibo[i]);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ibo[i]);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,meshes[i]->ni*sizeof(uint16_t),meshes[i]->idx,GL_STATIC_DRAW);}
+    /* T10: the 40 spiral boxes become ONE dynamic VBO (CPU-transformed per
+       frame) + one static merged IBO. Positions transformed on the CPU;
+       normals pass through unchanged because the shader lights with raw
+       (unrotated) normals - keeps output pixel-identical to per-item draws. */
+    GLuint spiralVbo,spiralIbo;
+    static float spv[N_STEPS*24*6];
+    static const float s_ident[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    {uint16_t*spi=malloc(N_STEPS*36*sizeof(uint16_t));
+     for(int b=0;b<N_STEPS;b++)for(int k=0;k<m_box.ni;k++)spi[b*m_box.ni+k]=m_box.idx[k]+(uint16_t)(b*24);
+     glGenBuffers(1,&spiralIbo);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,spiralIbo);
+     glBufferData(GL_ELEMENT_ARRAY_BUFFER,N_STEPS*m_box.ni*sizeof(uint16_t),spi,GL_STATIC_DRAW);free(spi);
+     glGenBuffers(1,&spiralVbo);glBindBuffer(GL_ARRAY_BUFFER,spiralVbo);
+     glBufferData(GL_ARRAY_BUFFER,sizeof(spv),NULL,GL_DYNAMIC_DRAW);}
 
     GLint su_f=glGetUniformLocation(skyP,"u_fwd"),su_r=glGetUniformLocation(skyP,"u_right"),su_u=glGetUniformLocation(skyP,"u_up"),su_e=glGetUniformLocation(skyP,"uEnv");
     GLint wu_p=glGetUniformLocation(waterP,"uProj"),wu_v=glGetUniformLocation(waterP,"uView"),wu_t=glGetUniformLocation(waterP,"u_time"),wu_c=glGetUniformLocation(waterP,"u_cam"),wu_e=glGetUniformLocation(waterP,"uEnv");
@@ -874,7 +887,21 @@ int main(int argc,char**argv){
         PT_E(2);
         PT_B(3);
         glUniform1f(s_refl,0.0f);
+        /* T10: rebuild the merged spiral VBO (positions only - see setup) */
+        {float*sp=spv;
+         for(int i=0;i<N_STEPS;i++){
+             float a=i*0.28f+t*0.15f,c=cosf(-a),s=sinf(-a);
+             float tx=3.1f*cosf(a),ty=0.15f+i*0.115f,tz=-3.4f+3.1f*sinf(a);
+             for(int v=0;v<24*6;v+=6){
+                 float px=m_box.v[v]*1.30f,py=m_box.v[v+1]*0.13f,pz=m_box.v[v+2]*0.80f;
+                 /* matches m_model column-major layout: x'=c*px+s*pz, z'=-s*px+c*pz */
+                 sp[v]=c*px+s*pz+tx;sp[v+1]=py+ty;sp[v+2]=-s*px+c*pz+tz;
+                 sp[v+3]=m_box.v[v+3];sp[v+4]=m_box.v[v+4];sp[v+5]=m_box.v[v+5];}
+             sp+=24*6;}
+         glBindBuffer(GL_ARRAY_BUFFER,spiralVbo);
+         glBufferSubData(GL_ARRAY_BUFFER,0,sizeof(spv),spv);}
         for(int k=0;k<ni;k++){
+            if(items[k].kind==0)continue;/* T10: spiral drawn once, merged */
             float mat,obj;int mi2=imodel(&items[k],t,model,&mat,&obj);
             glUniformMatrix4fv(s_m,1,GL_FALSE,model);glUniform1f(s_mat,mat);glUniform1f(s_obj,obj);
             glBindBuffer(GL_ARRAY_BUFFER,vbo[mi2]);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,ibo[mi2]);
@@ -882,6 +909,12 @@ int main(int argc,char**argv){
             glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
             if(mi2==7)glDrawArrays(GL_LINES,0,m_wire.nv);
             else glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
+        /* T10: the whole spiral in one draw call */
+        glUniformMatrix4fv(s_m,1,GL_FALSE,s_ident);glUniform1f(s_mat,3);glUniform1f(s_obj,-1.0f);
+        glBindBuffer(GL_ARRAY_BUFFER,spiralVbo);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,spiralIbo);
+        glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,24,(void*)0);glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,24,(void*)(12));
+        glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
+        glDrawElements(GL_TRIANGLES,N_STEPS*m_box.ni,GL_UNSIGNED_SHORT,0);
         PT_E(3);
         glDisable(GL_CULL_FACE);/* T7: sky/labels/ui need no culling */
 
