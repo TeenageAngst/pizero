@@ -450,6 +450,14 @@ static double mono(void){
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
     return (double)ts.tv_sec+1e-9*(double)ts.tv_nsec;
 }
+/* T9: evdev timestamps on this kernel (6.18/rpt) are CLOCK_REALTIME, not
+   MONOTONIC (verified: event sec ~ epoch). Latency must use the same clock
+   on both ends; realtime deltas over a few seconds are indistinguishable
+   from monotonic ones for this purpose. */
+static double rtmono(void){
+    struct timespec ts;clock_gettime(CLOCK_REALTIME,&ts);
+    return (double)ts.tv_sec+1e-9*(double)ts.tv_nsec;
+}
 
 /* T1 (Phase 7.0): per-frame instrumentation. Rings hold the last NRING
    samples; stats sort the ring on report (p95 = index floor(0.95*n)). */
@@ -778,6 +786,11 @@ int main(int argc,char**argv){
     Item items[N_STEPS+9];
     struct{struct gbm_bo*b;uint32_t fb;}fbc[4];int fbn=0;
     struct gbm_bo*prev=0,*old=0;
+    /* T9: input-latency instrumentation. ev.time is CLOCK_MONOTONIC (same
+       clock as mono()), so latency = mono() after present - evStamp is a
+       direct subtraction. Only fresh presses (age < 2 s) count. */
+    static double flirt[128];long fli=0;double evStamp=0;
+    long nKeyEv=0,nStamp=0,nStale=0;/* T9 debug counters */
     int inFD[8];int inN=0;
     for(int d=0;d<10&&inN<8;d++){char path[64];sprintf(path,"/dev/input/event%d",d);
         int f=open(path,O_RDONLY|O_NONBLOCK);if(f>=0)inFD[inN++]=f;}
@@ -795,6 +808,14 @@ int main(int argc,char**argv){
         double tswap=0,tsp=0,tslp=0;/* T1: this frame's component times */
         for(int q=0;q<inN;q++){struct input_event ev;
             while(read(inFD[q],&ev,sizeof(ev))==sizeof(ev)){
+                if(ev.type==EV_KEY){/* T9: remember the freshest key-press event time.
+                   input_event_sec/usec are the portable accessors (the raw member
+                   is timeval or __sec/__usec depending on time-bits config);
+                   the timestamps are CLOCK_REALTIME on this kernel (see rtmono). */
+                    nKeyEv++;
+                    double now=rtmono(),et=(double)ev.input_event_sec+(double)ev.input_event_usec*1e-6;
+                    if(ev.value==1&&now-et>=0.0&&now-et<2.0){evStamp=et;nStamp++;}
+                    else if(ev.value==1)nStale++;}
                 if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
               }}
         PT_B(0);
@@ -939,6 +960,9 @@ int main(int argc,char**argv){
                scanned out when the last flip latched at vblank */
             if(old){gbm_surface_release_buffer(gs,old);old=0;}
         }
+        /* T9: latency sample = post-present wall time - press event time
+           (both CLOCK_REALTIME - see rtmono) */
+        if(evStamp>0){flirt[fli%128]=rtmono()-evStamp;fli++;evStamp=0;}
         /* B6: real frame period, measured end to end (render + swap + present +
            sleep). Reported on a wall-clock interval because scanout runs
            1,000,000 frames and never reaches the summary line.
@@ -960,6 +984,15 @@ int main(int argc,char**argv){
                 ring_stat(fslep,rn,&lmn,&lav,&lp9,&lmx);
                 fprintf(stderr,"timing %df avg/p95 ms: cpu %.2f/%.2f swap %.2f/%.2f setplane %.2f/%.2f sleep %.2f/%.2f\n",
                         NRING,cav*1000,cp9*1000,sav*1000,sp9*1000,pav*1000,pp9*1000,lav*1000,lp9*1000);
+                if(fli>0){/* T9: input latency avg/p95 over the last <=128 samples */
+                    static double lb[128];int n=(fli<128)?(int)fli:128;
+                    for(int i=0;i<n;i++)lb[i]=flirt[(fli-n+i)%128];
+                    qsort(lb,n,sizeof(double),cmp_d);
+                    double s2=0;for(int i=0;i<n;i++)s2+=lb[i];
+                    int i95=(int)(n*0.95);if(i95>n-1)i95=n-1;
+                    fprintf(stderr,"input latency avg/p95 %.1f/%.1f ms (%d samples; keyev %ld stamp %ld stale %ld)\n",
+                            s2/n*1000,lb[i95]*1000,n,nKeyEv,nStamp,nStale);
+                }
                 if(pass_time){
                     static const char*nm[NPASS]={"clear","water","refl","scene","lbl","ui","sky"};
                     char buf[256];int off=0;
