@@ -394,3 +394,10 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | **Final** | | | | |
 
 > **T1 present-blocking verdict** (2026-12-20, 4x90s scanout runs, unanimous): `swap_blocks=no` (med 0.4 ms), `setplane_blocks=yes` (med 39-40 ms ≈ 2.4 vblanks). Frame floor 47-50 ms = 3 vblanks at 60 Hz. Component split at baseline: cpu ~10.3 ms, swap ~0.4 ms, setplane ~40 ms, sleep ~0.1-0.3 ms. Implication for pacing: the loop is already vblank-paced by the blocking SetPlane — T9 uses Branch A (shallowest non-tearing queue + render time under the vblank steps are the levers; there is no sleep to poll() during).
+
+> **T2 toggle cost table** (2026-12-20, render-only 300f, service stopped, 720p; baseline 19.5 fps / min-avg-max 46.8/51.4/87.9 ms):
+> marginal savings — sky 16.6 ms (28.8 fps), water 12.2 (25.6), grade-across-3-shaders 10.0 (24.2), blit 4.9 (21.6), refl 2.3 (20.5), labels+ui 1.0 (19.9).
+> clean `--pass-time` attribution (glFinish-serialized, absolutes inflated): sky 18.5 / scene 16.7 / water 16.6 / lbl 7.0 / refl 5.6 / blit 5.2 / ui 0.0 ms avg (p95 within 0.2 of avg everywhere).
+> **Blit verdict: 4.9 ms = 9.5% of frame ≥ 8% gate → Task 3 (direct-to-GBM, drop FBO+blit) PROCEEDS.**
+> **Grade verdict: NOT free — 10.0 ms (19%) across sky+water+scene at baseline. The sky share disappears with the T4 bake; re-measure `--no-grade` after T4 before deciding T8's placement.**
+> Ranking: sky ≈ scene > water >> blit > refl > ui. Note: lbl pass-time 7.0 ms vs 1.0 ms marginal — the per-frame label `glBufferSubData` stalls on GPU idle in serialized mode (supports 7.3's sync-point suspicion; marginal cost low, deprioritized).
