@@ -67,6 +67,26 @@ int main(void) {
     type("exit");
     press(KEY_ENTER);
     if (!pump_until(NULL, 5000)) { printf("FAIL exit\n"); return 1; }
+
+    /* Ctrl+C interrupts a long foreground command; marker "share" is not in
+       the typed text, so it can only come from the shell executing ls. */
+    if (term_open() != 0) { printf("FAIL reopen\n"); return 1; }
+    pump_until(NULL, 300);
+    type("sleep 30");
+    press(KEY_ENTER);
+    pump_until(NULL, 300);
+    term_key(KEY_LEFTCTRL, 1);
+    press(KEY_C);
+    term_key(KEY_LEFTCTRL, 0);
+    type("ls /usr");
+    press(KEY_ENTER);
+    if (!pump_until("share", 5000)) { printf("FAIL ctrl-c\n"); return 1; }
+
+    /* Ctrl+D at an empty prompt exits the shell and marks the session dead. */
+    term_key(KEY_LEFTCTRL, 1);
+    press(KEY_D);
+    term_key(KEY_LEFTCTRL, 0);
+    if (!pump_until(NULL, 5000)) { printf("FAIL ctrl-d\n"); return 1; }
     printf("term_smoke OK\n");
     return 0;
 }
