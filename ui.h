@@ -1,8 +1,9 @@
 /*
  * ui.h - in-scene keyboard-driven UI for the Y2K desktop.
- * States: 0=scene, 1=music window, 2=WireGuard panel, 3=peer detail.
+ * States: 0=scene, 1=music window, 2=WireGuard panel, 3=peer detail, 4=editor.
  * Esc closes/backs out everywhere; every panel shows its own key hints.
- * Text = Consolas atlas (font_data.h) drawn as cutout quads; panels = flat quads.
+ * Text = Consolas atlas (font_data.h) cutout quads, accumulated per frame and
+ * drawn in ONE per-vertex-color batch (ui_text_flush); panels = flat quads.
  */
 #ifndef UI_H
 #define UI_H
@@ -20,12 +21,17 @@ static WgApp wg;
 static int wg_sel=0, wg_top=0;
 static KmState ui_km;
 
-static GLuint ui_prog=0, ui_font=0, ui_vbo=0;
-static int ui_lblU=0, ui_colU=0, ui_pU=0, ui_vU=0;
-static int ui_lTex=0, ui_lCol=0, ui_lP=0, ui_lV=0;
+static GLuint ui_prog=0, ui_tex_prog=0, ui_font=0, ui_vbo=0, ui_tvbo=0;
+static int ui_colU=0, ui_pU=0, ui_vU=0;
+static int ui_tP=0, ui_tV=0, ui_tTex=0;
 static float ui_z=6.05f;
 static float ui_alpha=1.0f;
 #define UI_VF (1600*6*5)
+/* one text batch per frame: 8 floats per vertex (x,y,z,u,v,r,g,b) */
+#define UI_MAX_GLYPHS 1600
+#define UI_TVF (UI_MAX_GLYPHS*6*8)
+static float ui_tbuf[UI_TVF];
+static int ui_tn=0;
 
 static void ui_quad(float x0,float y0,float x1,float y1,float z,
                     float r,float g,float b,float*vb,int*vi){
@@ -33,37 +39,40 @@ static void ui_quad(float x0,float y0,float x1,float y1,float z,
                    {x0,y1,z,0,0},{x1,y0,z,0,0},{x1,y1,z,0,0}};
     for(int k=0;k<6;k++){vb[*vi+0]=v[k][0];vb[*vi+1]=v[k][1];vb[*vi+2]=v[k][2];(*vi)+=3;}
 }
-static void ui_text(const char*s,float x,float y,float sc,
-                    float r,float g,float b,float*proj,float*view,float*vb,int*vi,GLuint lblP){
+/* accumulate glyph quads into the frame's text batch (no GL calls) */
+static void ui_text(const char*s,float x,float y,float sc,float r,float g,float b){
     if(!s)return;
     int n=0;
-    for(const char*p=s;*p&&n<250;p++){
-        if(*vi+30>UI_VF)break;
+    for(const char*p=s;*p;p++){
+        if(ui_tn+48>UI_TVF)break;
         unsigned char c=(unsigned char)*p; if(c<32||c>126)continue;
         int gi=c-32, gx=(gi%FONT_COLS)*FONT_CW, gy=(gi/FONT_COLS)*FONT_CH;
         float u0=(float)gx/FONT_W, v0=(float)gy/FONT_H;
         float u1=(float)(gx+FONT_CW)/FONT_W, v1=(float)(gy+FONT_CH)/FONT_H;
         float px=x+n*FONT_CW*0.62f*sc, py=y;
         float cw=FONT_CW*0.62f*sc, ch=FONT_CH*sc;
-        float q[6][5]={{px,py,ui_z,u0,v0},{px,py-ch,ui_z,u0,v1},{px+cw,py,ui_z,u1,v0},
-                       {px,py-ch,ui_z,u0,v1},{px+cw,py-ch,ui_z,u1,v1},{px+cw,py,ui_z,u1,v0}};
-        for(int k=0;k<6;k++){vb[*vi+0]=q[k][0];vb[*vi+1]=q[k][1];vb[*vi+2]=q[k][2];
-                             vb[*vi+3]=q[k][3];vb[*vi+4]=q[k][4];(*vi)+=5;}
+        float q[6][8]={{px,py,ui_z,u0,v0,r,g,b},{px,py-ch,ui_z,u0,v1,r,g,b},{px+cw,py,ui_z,u1,v0,r,g,b},
+                       {px,py-ch,ui_z,u0,v1,r,g,b},{px+cw,py-ch,ui_z,u1,v1,r,g,b},{px+cw,py,ui_z,u1,v0,r,g,b}};
+        for(int k=0;k<6;k++){for(int m=0;m<8;m++)ui_tbuf[ui_tn+m]=q[k][m];ui_tn+=8;}
         n++;
     }
-    if(!n)return;
-    glUseProgram(lblP);
-    glUniformMatrix4fv(ui_lP,1,GL_FALSE,proj);
-    glUniformMatrix4fv(ui_lV,1,GL_FALSE,view);
-    glUniform3f(ui_lCol,r,g,b);
+}
+/* one textured draw for the whole frame's text */
+static void ui_text_flush(float*proj,float*view){
+    if(!ui_tn)return;
+    glUseProgram(ui_tex_prog);
+    glUniformMatrix4fv(ui_tP,1,GL_FALSE,proj);
+    glUniformMatrix4fv(ui_tV,1,GL_FALSE,view);
     glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,ui_font);
-    glBindBuffer(GL_ARRAY_BUFFER,ui_vbo);
-    glBufferSubData(GL_ARRAY_BUFFER,0,(size_t)n*6*5*sizeof(float),vb);
-    glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,20,(void*)0);
-    glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,20,(void*)(12));
-    glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
-    glDrawArrays(GL_TRIANGLES,0,n*6);
-    *vi=0;
+    glBindBuffer(GL_ARRAY_BUFFER,ui_tvbo);
+    glBufferSubData(GL_ARRAY_BUFFER,0,(size_t)ui_tn*sizeof(float),ui_tbuf);
+    glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,32,(void*)0);
+    glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,32,(void*)(12));
+    glVertexAttribPointer(2,3,GL_FLOAT,GL_FALSE,32,(void*)(20));
+    glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);glEnableVertexAttribArray(2);
+    glDrawArrays(GL_TRIANGLES,0,ui_tn/8);
+    ui_tn=0;
+    glDisableVertexAttribArray(2);
 }
 static void ui_flush(float*proj,float*view,int*vi,float r,float g,float b,GLuint prog,float*vb){
     if(!*vi)return;
@@ -76,6 +85,7 @@ static void ui_flush(float*proj,float*view,int*vi,float r,float g,float b,GLuint
     glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,12,(void*)0);
     glEnableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
     glDrawArrays(GL_TRIANGLES,0,*vi/3);
     *vi=0;
 }
@@ -139,6 +149,24 @@ static void ui_init(void){
     glTexImage2D(GL_TEXTURE_2D,0,GL_ALPHA,FONT_W,FONT_H,0,GL_ALPHA,GL_UNSIGNED_BYTE,font_rgba);
     glGenBuffers(1,&ui_vbo);glBindBuffer(GL_ARRAY_BUFFER,ui_vbo);
     glBufferData(GL_ARRAY_BUFFER,UI_VF*sizeof(float),NULL,GL_DYNAMIC_DRAW);
+    /* batched per-vertex-color text program (aPos/aUv/aCol) */
+    {
+        const char*tvs="attribute vec3 aPos;attribute vec2 aUv;attribute vec3 aCol;"
+            "uniform mat4 uProj,uView;varying vec2 vUv;varying vec3 vCol;"
+            "void main(){vUv=aUv;vCol=aCol;gl_Position=uProj*uView*vec4(aPos,1.0);}";
+        const char*tfs="precision mediump float;uniform sampler2D uTex;varying vec2 vUv;varying vec3 vCol;"
+            "void main(){vec4 c=texture2D(uTex,vUv);if(c.a<0.5)discard;gl_FragColor=vec4(vCol,1.0);}";
+        GLuint tv=glCreateShader(GL_VERTEX_SHADER);glShaderSource(tv,1,&tvs,NULL);glCompileShader(tv);
+        GLuint tf=glCreateShader(GL_FRAGMENT_SHADER);glShaderSource(tf,1,&tfs,NULL);glCompileShader(tf);
+        ui_tex_prog=glCreateProgram();
+        glBindAttribLocation(tv,0,"aPos");glBindAttribLocation(tv,1,"aUv");glBindAttribLocation(tv,2,"aCol");
+        glAttachShader(ui_tex_prog,tv);glAttachShader(ui_tex_prog,tf);glLinkProgram(ui_tex_prog);
+        ui_tP=glGetUniformLocation(ui_tex_prog,"uProj");ui_tV=glGetUniformLocation(ui_tex_prog,"uView");
+        ui_tTex=glGetUniformLocation(ui_tex_prog,"uTex");
+        glUseProgram(ui_tex_prog);glUniform1i(ui_tTex,0);
+    }
+    glGenBuffers(1,&ui_tvbo);glBindBuffer(GL_ARRAY_BUFFER,ui_tvbo);
+    glBufferData(GL_ARRAY_BUFFER,UI_TVF*sizeof(float),NULL,GL_DYNAMIC_DRAW);
     /* scan ~/music */
     DIR*d=opendir("/home/carl/music");
     if(d){struct dirent*e;
@@ -242,7 +270,7 @@ static void ui_key(int code,int value,int*sel){
         return;
     }
 }
-static void ui_draw(float*proj,float*view,GLuint lblP){
+static void ui_draw(float*proj,float*view){
     if(ui_state==0)return;
     float vb[UI_VF];int vi=0;
     const float z=6.0f, px=-3.3f, py=0.3f, pw=6.6f, ph=4.0f;
@@ -257,40 +285,40 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
     float sc=0.010f, tx=px+0.25f, ty=py+ph-0.25f;
     char line[160];
     if(ui_state==1){
-        ui_text("MUSIC",tx,ty,sc*1.6f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        ui_text("MUSIC",tx,ty,sc*1.6f,0.9f,0.95f,1.0f);
         ty-=0.35f;
         for(int i=0;i<ntracks;i++){
             snprintf(line,sizeof line,"%s%s",i==mt_sel?"> ":"  ",mtracks[i]);
-            ui_text(line,tx,ty,sc,i==mt_sel?1.0f:0.75f,i==mt_sel?0.85f:0.78f,i==mt_sel?0.55f:0.85f,proj,view,vb,&vi,lblP);
+            ui_text(line,tx,ty,sc,i==mt_sel?1.0f:0.75f,i==mt_sel?0.85f:0.78f,i==mt_sel?0.55f:0.85f);
             ty-=0.26f;
         }
         ty-=0.1f;
         snprintf(line,sizeof line,"NOW PLAYING: %s",ntracks>0?mtracks[mt_sel]:"-");
-        ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f,proj,view,vb,&vi,lblP);ty-=0.26f;
+        ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f);ty-=0.26f;
         char bars[32];int bi=0;for(int i=0;i<10;i++)bars[bi++]=i<mvol?'#':'.';bars[bi]=0;
         snprintf(line,sizeof line,"VOL [%s] %d/10",bars,mvol);
-        ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f,proj,view,vb,&vi,lblP);ty-=0.4f;
-        ui_text("UP/DN SELECT   L/R VOLUME   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f);ty-=0.4f;
+        ui_text("UP/DN SELECT   L/R VOLUME   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f);
+        ui_text_flush(proj,view);
         return;
     }
     if(ui_state==2){
-        ui_text("WIREGUARD",tx,ty,sc*1.6f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        ui_text("WIREGUARD",tx,ty,sc*1.6f,0.9f,0.95f,1.0f);
         const char*sw=wg_state_word(&wg);
         if(sw&&sw[0]){
-            ui_text(sw,px+pw-0.25f-ui_w(sw,sc),ty,sc,1.0f,0.85f,0.55f,proj,view,vb,&vi,lblP);
+            ui_text(sw,px+pw-0.25f-ui_w(sw,sc),ty,sc,1.0f,0.85f,0.55f);
         }else{
             const char*st=wg.up?"UP":"DOWN";
             ui_text(st,px+pw-0.25f-ui_w(st,sc),ty,sc,
-                    wg.up?0.55f:0.6f,wg.up?1.0f:0.65f,wg.up?0.6f:0.75f,
-                    proj,view,vb,&vi,lblP);
+                    wg.up?0.55f:0.6f,wg.up?1.0f:0.65f,wg.up?0.6f:0.75f);
         }
         snprintf(line,sizeof line,"%s %s udp/%s",WG_IFACE,
                  wg.model.address[0]?wg.model.address:"-",
                  wg.model.listen_port[0]?wg.model.listen_port:"-");
-        ui_text(line,tx,ty-0.42f,sc,0.8f,0.9f,1.0f,proj,view,vb,&vi,lblP);
+        ui_text(line,tx,ty-0.42f,sc,0.8f,0.9f,1.0f);
         if(wg.model.pubkey[0]){
             snprintf(line,sizeof line,"PUBLIC KEY %s",wg.model.pubkey);
-            ui_text(line,tx,ty-0.68f,sc*0.9f,0.72f,0.82f,0.92f,proj,view,vb,&vi,lblP);
+            ui_text(line,tx,ty-0.68f,sc*0.9f,0.72f,0.82f,0.92f);
         }
         int n=wg.model.npeers;
         if(n>0){
@@ -304,7 +332,7 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
         }else{wg_sel=0;wg_top=0;}
         float ry=3.05f;
         if(n==0){
-            ui_text("(no peers)",tx,ry,sc,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+            ui_text("(no peers)",tx,ry,sc,0.6f,0.65f,0.75f);
         }else{
             for(int i=wg_top;i<n&&i<wg_top+6;i++){
                 const WgPeer*p=&wg.model.peers[i];
@@ -318,28 +346,28 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
                          i==wg_sel?'>':' ',label,
                          p->allowed[0]?p->allowed:"-",ago,rx,txs);
                 int sel=i==wg_sel;
-                ui_text(line,tx,ry,sc,sel?1.0f:0.78f,sel?0.85f:0.82f,sel?0.55f:0.90f,proj,view,vb,&vi,lblP);
+                ui_text(line,tx,ry,sc,sel?1.0f:0.78f,sel?0.85f:0.82f,sel?0.55f:0.90f);
                 ry-=0.26f;
             }
         }
         if(wg.status[0]){
             snprintf(line,sizeof line,"%.78s",wg.status);
             ui_text(line,tx,0.90f,sc*0.9f,
-                    wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f,
-                    proj,view,vb,&vi,lblP);
+                    wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f);
         }
-        ui_text("UP/DN PEER  ENTER DETAILS  T TOGGLE  E EDIT  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        ui_text("UP/DN PEER  ENTER DETAILS  T TOGGLE  E EDIT  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f);
+        ui_text_flush(proj,view);
         return;
     }
     if(ui_state==3){
         const WgPeer*p=ui_cur_peer();
-        ui_text(p?ui_peer_label(p):"PEER",tx,ty,sc*1.4f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        ui_text(p?ui_peer_label(p):"PEER",tx,ty,sc*1.4f,0.9f,0.95f,1.0f);
         float y=ty-0.42f;
         const float vx=tx+1.05f;
         if(p){
             char val[512],ago[32],rx[32],txs[32],ka[16];
-            ui_text("PUBLIC KEY",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-            ui_text(p->pubkey[0]?p->pubkey:"-",vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            ui_text("PUBLIC KEY",tx,y,sc,0.65f,0.72f,0.85f);
+            ui_text(p->pubkey[0]?p->pubkey:"-",vx,y,sc,0.9f,0.95f,1.0f);
             y-=0.26f;
             const char*al=p->allowed[0]?p->allowed:"-";
             size_t alen=strlen(al),off=0;
@@ -349,43 +377,44 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
                 size_t chunk=alen-off;
                 if(chunk>66)chunk=66;
                 memcpy(seg,al+off,chunk);seg[chunk]='\0';
-                if(first)ui_text("ALLOWED IPS",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-                ui_text(seg,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+                if(first)ui_text("ALLOWED IPS",tx,y,sc,0.65f,0.72f,0.85f);
+                ui_text(seg,vx,y,sc,0.9f,0.95f,1.0f);
                 y-=0.26f;
                 off+=chunk;
                 first=0;
             }while(off<alen);
-            ui_text("ENDPOINT",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-            ui_text(p->endpoint[0]?p->endpoint:"(none)",vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            ui_text("ENDPOINT",tx,y,sc,0.65f,0.72f,0.85f);
+            ui_text(p->endpoint[0]?p->endpoint:"(none)",vx,y,sc,0.9f,0.95f,1.0f);
             y-=0.26f;
             wg_fmt_ago(p->handshake,(long long)time(NULL),ago,sizeof ago);
-            ui_text("HANDSHAKE",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-            ui_text(ago,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            ui_text("HANDSHAKE",tx,y,sc,0.65f,0.72f,0.85f);
+            ui_text(ago,vx,y,sc,0.9f,0.95f,1.0f);
             y-=0.26f;
             wg_fmt_bytes(p->rx,rx,sizeof rx);
             wg_fmt_bytes(p->tx,txs,sizeof txs);
             snprintf(val,sizeof val,"rx %s / tx %s",rx,txs);
-            ui_text("TRANSFER",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-            ui_text(val,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            ui_text("TRANSFER",tx,y,sc,0.65f,0.72f,0.85f);
+            ui_text(val,vx,y,sc,0.9f,0.95f,1.0f);
             y-=0.26f;
             if(p->keepalive>0)snprintf(ka,sizeof ka,"%ds",p->keepalive);
             else snprintf(ka,sizeof ka,"off");
-            ui_text("KEEPALIVE",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-            ui_text(ka,vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            ui_text("KEEPALIVE",tx,y,sc,0.65f,0.72f,0.85f);
+            ui_text(ka,vx,y,sc,0.9f,0.95f,1.0f);
             y-=0.26f;
-            ui_text("PRESHARED",tx,y,sc,0.65f,0.72f,0.85f,proj,view,vb,&vi,lblP);
-            ui_text(p->psk_set?"set":"none",vx,y,sc,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+            ui_text("PRESHARED",tx,y,sc,0.65f,0.72f,0.85f);
+            ui_text(p->psk_set?"set":"none",vx,y,sc,0.9f,0.95f,1.0f);
             y-=0.26f;
         }
-        ui_text("ENTER/BACKSPACE BACK   ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        ui_text("ENTER/BACKSPACE BACK   ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f);
+        ui_text_flush(proj,view);
         return;
     }
     if(ui_state==4){
         snprintf(line,sizeof line,"EDIT %s%s",WG_CONF_FILE,wg.ed.dirty?" *":"");
-        ui_text(line,tx,ty,sc*1.3f,0.9f,0.95f,1.0f,proj,view,vb,&vi,lblP);
+        ui_text(line,tx,ty,sc*1.3f,0.9f,0.95f,1.0f);
         const char*sw=wg_state_word(&wg);
         if(sw&&sw[0])
-            ui_text(sw,px+pw-0.25f-ui_w(sw,sc*0.9f),ty,sc*0.9f,1.0f,0.85f,0.55f,proj,view,vb,&vi,lblP);
+            ui_text(sw,px+pw-0.25f-ui_w(sw,sc*0.9f),ty,sc*0.9f,1.0f,0.85f,0.55f);
         wg_ed_fit(&wg.ed,10,80);
         const float row0=ty-0.40f,rowstep=0.25f,adv=FONT_CW*0.62f*sc,chh=FONT_CH*sc;
         int caret_col=-1;
@@ -405,18 +434,18 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
                 if(cc>0){
                     memcpy(tmp,wg.ed.line[li]+wg.ed.left,(size_t)cc);
                     tmp[cc]='\0';
-                    ui_text(tmp,tx,row_y,sc,0.85f,0.9f,0.95f,proj,view,vb,&vi,lblP);
+                    ui_text(tmp,tx,row_y,sc,0.85f,0.9f,0.95f);
                 }
                 if(cc+1<nvis){
                     int k=nvis-cc-1;
                     memcpy(tmp,wg.ed.line[li]+wg.ed.left+cc+1,(size_t)k);
                     tmp[k]='\0';
-                    ui_text(tmp,tx+(float)(cc+1)*adv,row_y,sc,0.85f,0.9f,0.95f,proj,view,vb,&vi,lblP);
+                    ui_text(tmp,tx+(float)(cc+1)*adv,row_y,sc,0.85f,0.9f,0.95f);
                 }
             }else{
                 memcpy(tmp,wg.ed.line[li]+wg.ed.left,(size_t)nvis);
                 tmp[nvis]='\0';
-                ui_text(tmp,tx,row_y,sc,0.85f,0.9f,0.95f,proj,view,vb,&vi,lblP);
+                ui_text(tmp,tx,row_y,sc,0.85f,0.9f,0.95f);
             }
         }
         if(caret_col>=0){
@@ -427,18 +456,18 @@ static void ui_draw(float*proj,float*view,GLuint lblP){
             ui_flush(proj,view,&vi,1.0f,0.85f,0.4f,ui_prog,vb);
             if(wg.ed.cx<wg.ed.len[wg.ed.cy]){
                 char g[2]={wg.ed.line[wg.ed.cy][wg.ed.cx],'\0'};
-                ui_text(g,cx0,row_y,sc,0.08f,0.08f,0.12f,proj,view,vb,&vi,lblP);
+                ui_text(g,cx0,row_y,sc,0.08f,0.08f,0.12f);
             }
         }
         if(wg.ed.discard_armed){
-            ui_text("UNSAVED - ESC AGAIN TO DISCARD",tx,0.90f,sc*0.9f,1.0f,0.45f,0.4f,proj,view,vb,&vi,lblP);
+            ui_text("UNSAVED - ESC AGAIN TO DISCARD",tx,0.90f,sc*0.9f,1.0f,0.45f,0.4f);
         }else if(wg.status[0]){
             snprintf(line,sizeof line,"%.78s",wg.status);
             ui_text(line,tx,0.90f,sc*0.9f,
-                    wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f,
-                    proj,view,vb,&vi,lblP);
+                    wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f);
         }
-        ui_text("TYPE  ENTER  PGUP/PGDN  CTRL+S SAVE  ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f,proj,view,vb,&vi,lblP);
+        ui_text("TYPE  ENTER  PGUP/PGDN  CTRL+S SAVE  ESC BACK",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f);
+        ui_text_flush(proj,view);
         return;
     }
 }

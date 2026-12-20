@@ -747,8 +747,6 @@ int main(int argc,char**argv){
        (EGL_DEPTH_SIZE, verified at config time). skyVbo stays: the sky quad
        and (later, T4) the baked-sky replay use it. */
     ui_init();
-    ui_lTex=glGetUniformLocation(lblP,"uTex");ui_lCol=glGetUniformLocation(lblP,"u_col");
-    ui_lP=glGetUniformLocation(lblP,"uProj");ui_lV=glGetUniformLocation(lblP,"uView");
     termdraw_init(ui_font);
 
     const Mesh*meshes[8]={&m_pyr,&m_orb,&m_orbS,&m_box,&m_torus,&m_col,&m_stat,&m_wire};
@@ -1041,7 +1039,7 @@ int main(int argc,char**argv){
             glDrawArrays(GL_TRIANGLE_STRIP,0,4);}
         PT_E(4);
         PT_B(5);
-        if(pmode==PM_DESK) ui_draw(proj,view,lblP);
+        if(pmode==PM_DESK) ui_draw(proj,view);
         PT_E(5);
         }
         }
