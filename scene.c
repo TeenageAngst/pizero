@@ -34,6 +34,7 @@
 #include <linux/input.h>
 #include "labels_data.h"
 #include "ui.h"
+#include "term.h"
 
 #ifndef W
 #define W 640
@@ -420,8 +421,10 @@ static GLuint compile(GLenum t,const char*s){GLuint sh=glCreateShader(t);glShade
 static GLuint linkP(const char*vs,const char*fs){GLuint p=glCreateProgram();
     GLuint v=compile(GL_VERTEX_SHADER,vs),f=compile(GL_FRAGMENT_SHADER,fs);
     glBindAttribLocation(v,0,"pos");glBindAttribLocation(v,0,"aPos");glBindAttribLocation(v,1,"aNormal");glBindAttribLocation(v,1,"aUV");
+    glBindAttribLocation(v,2,"aCol");
     glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);GLint ok=0;glGetProgramiv(p,GL_LINK_STATUS,&ok);
     if(!ok){char l[1024];glGetProgramInfoLog(p,1024,NULL,l);printf("LKFAIL %s\n",l);}return p;}
+#include "termdraw.h"
 
 typedef struct{float z;int kind;int idx;}Item;
 static int cmp(const void*a,const void*b){float d=((const Item*)a)->z-((const Item*)b)->z;return d<0?-1:d>0?1:0;}
@@ -491,7 +494,7 @@ static int prn[NPASS];
 static int tg_sky=1,tg_water=1,tg_refl=1,tg_ui=1,tg_grade=1;/* T3: tg_blit retired with the blit */
 
 int main(int argc,char**argv){
-    int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0,serial=0,pass_time=0;
+    int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0,serial=0,pass_time=0,term_test=0;
     double tfix=-1.0;/* T1: >=0 pins animation time t (deterministic A/B captures) */
     for(int i=1;i<argc;i++){if(!strcmp(argv[i],"--frames")&&i+1<argc)frames=atoi(argv[++i]);
         if(!strcmp(argv[i],"--select")&&i+1<argc)sel=atoi(argv[++i]);
@@ -503,6 +506,7 @@ int main(int argc,char**argv){
         if(!strcmp(argv[i],"--tfix")&&i+1<argc)tfix=atof(argv[++i]);
         if(!strcmp(argv[i],"--serial"))serial=1;
         if(!strcmp(argv[i],"--pass-time"))pass_time=1;
+        if(!strcmp(argv[i],"--term"))term_test=1;
         if(!strcmp(argv[i],"--no-sky"))tg_sky=0;
         if(!strcmp(argv[i],"--no-water"))tg_water=0;
         if(!strcmp(argv[i],"--no-refl"))tg_refl=0;
@@ -692,6 +696,7 @@ int main(int argc,char**argv){
     ui_init();
     ui_lTex=glGetUniformLocation(lblP,"uTex");ui_lCol=glGetUniformLocation(lblP,"u_col");
     ui_lP=glGetUniformLocation(lblP,"uProj");ui_lV=glGetUniformLocation(lblP,"uView");
+    termdraw_init(ui_font);
 
     const Mesh*meshes[8]={&m_pyr,&m_orb,&m_orbS,&m_box,&m_torus,&m_col,&m_stat,&m_wire};
     GLuint vbo[9],ibo[9];
@@ -743,6 +748,7 @@ int main(int argc,char**argv){
     float tf=tanf(27.5f*(float)M_PI/180),asp=(float)W/(float)H;
     float rs[3]={rgt[0]*tf*asp,rgt[1]*tf*asp,rgt[2]*tf*asp};
     float us[3]={upv[0]*tf,upv[1]*tf,upv[2]*tf};
+    if(term_test){ eye[0]=2.8f;eye[1]=1.7f;eye[2]=5.74f; ctr[0]=2.8f;ctr[1]=1.7f;ctr[2]=4.6f; m_lookat(view,eye,ctr,up); term_open(); }
 
     /* T4: bake the static sky once at startup. The camera never moves and the
        sky shader has no u_time, so the sky image is identical every frame;
@@ -831,6 +837,7 @@ int main(int argc,char**argv){
                     else if(ev.value==1)nStale++;}
                 if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
               }}
+        term_pump();
         PT_B(0);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
@@ -950,6 +957,7 @@ int main(int argc,char**argv){
         ui_draw(proj,view,lblP);
         PT_E(5);
         }
+        if(term_test) termdraw_draw(proj,view,mono()-t0);
         /* T3: no blit - FB 0 (the surface) already holds the finished frame.
            Present-time state cleanup as the blit used to do. */
         glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);
