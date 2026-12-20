@@ -1,0 +1,11 @@
+[Unit]
+Description=Boot process watcher (diagnostic)
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/bootwatch.sh
+
+[Install]
+WantedBy=sysinit.target

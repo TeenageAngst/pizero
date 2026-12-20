@@ -1,0 +1,13 @@
+[Unit]
+Description=WiFi connectivity watchdog (reboot Pi if wlan0 goes dark)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wifi-watchdog.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
