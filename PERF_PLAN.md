@@ -383,7 +383,7 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | Baseline re-measured (with `-O2 -ffast-math`) | 19.6 (min/avg/p95/max 47.0/51.0/56.5/106.6 ms, mean of 3x90s) | 0 vs `-O0` (19.6; 48.5/50.3/50.0/89.8) — GPU-bound; `-O2` adopted for startup + headroom | yes | baseline |
 | 0 — wall-clock animation time | 19.6 (unchanged, as expected) | 0 | yes (motion now real-time at 19 fps) | kept (prerequisite, T1) |
 | 1 — direct rendering, drop FBO + blit | 19.8 (45.1/50.6/50.1/93.7 ms; run2 19.7, 44.4/50.1/50.0/106.7) | render-only 19.5→20.7 fps (avg 51.4→48.5 ms, −2.9); scanout fps flat on the vblank grid but frame min −2.6 ms toward the 33.3 step; cpu −1.7 ms; swap 0.4→1.6 ms (surface now a render target) | yes — mean abs diff 0.86/255, 24/921600 px >8, max 30 (depth16→24 + path rounding; imperceptible) | kept (vblank rule: frame time fell, fps flat) |
-| 2 — bake static sky | | | | |
+| 2 — bake static sky | 28.9 (32.9/34.4/50.0/75.3 ms; run2 28.8, 32.1/34.2/48.1/83.2) | render-only 20.7→29.6 fps (avg 48.5→33.9 ms); scanout +9.2 fps; frame min now at the 2-vblank (33.3) step; setplane wait 40→23-26 ms | yes — mean abs diff 0.52/255, 24/921600 hot px (same depth residue as T3, none new) | kept |
 | 3 — sky last at far depth (LEQUAL) | | | | |
 | 4 — cubemap env lookups | | | | |
 | 5 — back-face culling (fixed windings) | | | | |
@@ -394,6 +394,8 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | **Final** | | | | |
 
 > **T1 present-blocking verdict** (2026-12-20, 4x90s scanout runs, unanimous): `swap_blocks=no` (med 0.4 ms), `setplane_blocks=yes` (med 39-40 ms ≈ 2.4 vblanks). Frame floor 47-50 ms = 3 vblanks at 60 Hz. Component split at baseline: cpu ~10.3 ms, swap ~0.4 ms, setplane ~40 ms, sleep ~0.1-0.3 ms. Implication for pacing: the loop is already vblank-paced by the blocking SetPlane — T9 uses Branch A (shallowest non-tearing queue + render time under the vblank steps are the levers; there is no sleep to poll() during).
+
+> **T4 driver finding (matters for any future FBO→texture use):** on this vc4/Mesa stack, **sampling a texture that was an FBO color attachment reads black** — the bake readback sees the sky, the sampler sees zeros. Bisected over 4 builds: constant-color FS draws fine (draw path OK); sampling a known-good texture (envTex) in the same program works; keeping the FBO alive doesn't help; the old fboTex only worked because it was re-rendered every frame. **Fix: `glCopyTexSubImage2D` into a fresh plain texture at bake time** (driver-internal read-back path). Baked sky is pixel-faithful (diff 0.52/255 mean).
 
 > **T2 toggle cost table** (2026-12-20, render-only 300f, service stopped, 720p; baseline 19.5 fps / min-avg-max 46.8/51.4/87.9 ms):
 > marginal savings — sky 16.6 ms (28.8 fps), water 12.2 (25.6), grade-across-3-shaders 10.0 (24.2), blit 4.9 (21.6), refl 2.3 (20.5), labels+ui 1.0 (19.9).

@@ -667,6 +667,57 @@ int main(int argc,char**argv){
     float rs[3]={rgt[0]*tf*asp,rgt[1]*tf*asp,rgt[2]*tf*asp};
     float us[3]={upv[0]*tf,upv[1]*tf,upv[2]*tf};
 
+    /* T4: bake the static sky once at startup. The camera never moves and the
+       sky shader has no u_time, so the sky image is identical every frame;
+       per frame it is now one textured quad (bakeP + the replay in the loop).
+       RGBA8 per the merge-note caution: RGB565 bands and defeats the baked
+       dither. Rendered with skyP exactly as the per-frame pass used to (grade
+       included, so the dither is baked in). */
+    GLuint skyBakeTex=0,bakeP=0;
+    {
+        const char*bvs="attribute vec2 pos;varying vec2 uv;void main(){uv=pos*0.5+0.5;gl_Position=vec4(pos,0.0,1.0);}";
+        const char*bfs="precision mediump float;varying vec2 uv;uniform sampler2D uTex;void main(){gl_FragColor=texture2D(uTex,uv);}";/* T4 DEBUG bisect2: sample again */
+        bakeP=glCreateProgram();
+        GLuint bv=compile(GL_VERTEX_SHADER,bvs),bf=compile(GL_FRAGMENT_SHADER,bfs);
+        glBindAttribLocation(bv,0,"pos");
+        glAttachShader(bakeP,bv);glAttachShader(bakeP,bf);glLinkProgram(bakeP);
+        {GLint lks=0;glGetProgramiv(bakeP,GL_LINK_STATUS,&lks);printf("bakeP link=%d\n",lks);}
+        GLint bt=glGetUniformLocation(bakeP,"uTex");glUniform1i(bt,0);
+
+        GLuint tfbo=0,ttex=0;
+        glGenTextures(1,&ttex);glBindTexture(GL_TEXTURE_2D,ttex);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,W,H,0,GL_RGBA,GL_UNSIGNED_BYTE,0);
+        glGenFramebuffers(1,&tfbo);glBindFramebuffer(GL_FRAMEBUFFER,tfbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ttex,0);
+        printf("T4 bake fbo status 0x%x\n",glCheckFramebufferStatus(GL_FRAMEBUFFER));
+        glViewport(0,0,W,H);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(skyP);
+        glUniform3f(su_f,fwd[0],fwd[1],fwd[2]);glUniform3f(su_r,rs[0],rs[1],rs[2]);glUniform3f(su_u,us[0],us[1],us[2]);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,envTex);
+        glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        glFinish();
+        /* T4: this vc4/Mesa stack samples a texture that was an FBO color
+           attachment as black (bake readback sees the sky, the sampler sees
+           zeros - bisected in T4). glCopyTexSubImage2D is the driver-internal
+           read-back path and yields a clean sampleable texture. */
+        GLuint cpy=0;
+        glGenTextures(1,&cpy);glBindTexture(GL_TEXTURE_2D,cpy);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,W,H,0,GL_RGBA,GL_UNSIGNED_BYTE,0);
+        glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,W,H);
+        glFinish();
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glDeleteFramebuffers(1,&tfbo);
+        glDeleteTextures(1,&ttex);
+        skyBakeTex=cpy;
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        printf("T4 sky baked %dx%d\n",W,H);
+    }
+
     glDisable(GL_DEPTH_TEST);glDisable(GL_CULL_FACE);
     Item items[N_STEPS+9];
     struct{struct gbm_bo*b;uint32_t fb;}fbc[4];int fbn=0;
@@ -694,13 +745,16 @@ int main(int argc,char**argv){
         glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 
-        if(tg_sky){/* T2: --no-sky - clear stays, sky draw skipped */
-        glUseProgram(skyP);
-        glDisableVertexAttribArray(1);
-        glUniform3f(su_f,fwd[0],fwd[1],fwd[2]);glUniform3f(su_r,rs[0],rs[1],rs[2]);glUniform3f(su_u,us[0],us[1],us[2]);
-        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,envTex);
+        if(tg_sky){/* T4: replay the baked sky - one textured quad. Depth off:
+                      the quad is pure background; objects occlude via their own
+                      depth against the 1.0 clear (same semantics as the old
+                      procedural sky at z=0.999, which nothing ever reached). */
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(bakeP);
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,skyBakeTex);
         glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        glEnable(GL_DEPTH_TEST);
         }
         PT_E(0);
 
