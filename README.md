@@ -15,9 +15,13 @@ questions. This README is the map.
 |---|---|
 | `scene.c` | The desktop. All-in-one renderer + KMS scanout presenter. |
 | `ui.h` | Label/UI helpers shared by the scene. |
+| `term.h` | PTY + libvterm terminal core (no GL): spawn as `carl`, output pump, evdev key translation. |
+| `termdraw.h` | Terminal cell renderer: one shader, one dynamic VBO on the terminal cube face. |
+| `keymap.h` | Pure US-QWERTY evdev key mapping (host-testable). |
 | `font_data.h`, `labels_data.h` | Generated font/label texture data (build inputs). |
 | `genfont.py`, `genlabels.py` | Regenerate the above (PIL + Windows fonts). |
 | `font_atlas.png` | Output/reference for the font atlas. |
+| `tests/` | Host keymap test, Pi terminal smoke test, font atlas check. |
 | `y2k-desktop.service` | systemd unit: autostart the desktop at boot. |
 | `wifi-watchdog.sh/.service` | Reboots the Pi if wlan0 is dark 3x20s (self-heal). |
 | `install-heal.sh` | One-shot Pi setup: binary, watchdog, service, kernel.panic=10. |
@@ -32,9 +36,10 @@ questions. This README is the map.
 ## Build (on the Pi)
 
 ```sh
+sudo apt-get install -y libvterm-dev    # one-time: terminal VT engine
 cd ~/src
 gcc -O2 -ffast-math -I/usr/include/libdrm -DW=1280 -DH=720 scene.c \
-    -o /usr/local/bin/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm
+    -o /usr/local/bin/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm -lvterm -lutil
 ```
 
 `-DW`/`-DH` default to 640x360 — **always pass them** (a mismatched build
@@ -56,6 +61,26 @@ and presents via `drmModeSetPlane`** (plane-only atomic). Do NOT use plain
 `--scanout` (drmModeSetCrtc) while fbcon owns the display — on kernel
 6.18+rpt that modeset parks the HDMI pixel clock and the TV goes NO INPUT.
 Full root-cause writeup in `STATUS.md`.
+
+## Terminal
+
+Select **TERMINAL** on the desktop and press Enter (or Space): the camera flies
+in (~0.45 s), the cube settles face-on, and an 80x24 bash prompt appears. The
+shell runs as user `carl` on a real PTY with `TERM=xterm-256color`, so `htop`,
+`nano`, `less`, tab completion, history, arrows, Ctrl keys and shifted symbols
+all work. Esc is passed through to the running program.
+
+Leave the terminal with **Super** or **Ctrl+Alt+Q**; the camera flies back out
+and the session stays alive for the next visit (your cwd and running jobs are
+preserved). Exiting the shell (`exit` or Ctrl+D) zooms out automatically; the
+next Enter on TERMINAL starts a fresh shell. While the terminal is open the
+keyboard devices are grabbed (`EVIOCGRAB`) so VT switches and Ctrl+Alt+Del do
+not steal the display.
+
+`scene.c --term` opens the session directly into the terminal camera pose and
+renders offscreen (use with `--frames N --fps_ms 5` for deterministic captures).
+The font atlas includes box-drawing and block glyphs (U+2500-259F); regenerate
+it with `python genfont.py` (needs Cascadia Mono alongside Consolas).
 
 ## Health checks
 
