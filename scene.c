@@ -406,8 +406,18 @@ static void ring_stat(const double*ring,int rn,double*mn,double*avg,double*p95,d
     *mn=tmp[0];*avg=s/n;*p95=tmp[i95];*mx=tmp[n-1];
 }
 
+/* T1 --pass-time: attribution for the 7 render passes (render-only
+   profiling; glFinish-serialized, so absolute fps in this mode is
+   meaningless - attribution only).
+   Pass indices: 0 sky, 1 water, 2 refl, 3 scene, 4 lbl, 5 ui, 6 blit */
+#define NPASS 7
+static double pt_s[NPASS],pring[NPASS][NRING];
+static int prn[NPASS];
+#define PT_B(i) if(pass_time){glFinish();pt_s[i]=mono();}
+#define PT_E(i) if(pass_time){glFinish();double _e=mono()-pt_s[i];pring[i][prn[i]%NRING]=_e;prn[i]++;}
+
 int main(int argc,char**argv){
-    int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0;
+    int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0,serial=0,pass_time=0;
     double tfix=-1.0;/* T1: >=0 pins animation time t (deterministic A/B captures) */
     for(int i=1;i<argc;i++){if(!strcmp(argv[i],"--frames")&&i+1<argc)frames=atoi(argv[++i]);
         if(!strcmp(argv[i],"--select")&&i+1<argc)sel=atoi(argv[++i]);
@@ -416,7 +426,9 @@ int main(int argc,char**argv){
         if(!strcmp(argv[i],"--scanout"))scanout=1;
         if(!strcmp(argv[i],"--noflip"))noflip=1;
         if(!strcmp(argv[i],"--nosetcrtc"))nosetcrtc=1;
-        if(!strcmp(argv[i],"--tfix")&&i+1<argc)tfix=atof(argv[++i]);}
+        if(!strcmp(argv[i],"--tfix")&&i+1<argc)tfix=atof(argv[++i]);
+        if(!strcmp(argv[i],"--serial"))serial=1;
+        if(!strcmp(argv[i],"--pass-time"))pass_time=1;}
     /* B6: the pacing sleep used to be built as {0, fps_ms*1000000}, so any
        --fps_ms >= 1000 made tv_nsec invalid and nanosleep returned EINVAL
        immediately - the "pacing" sleep became a busy loop. Negative values did
@@ -660,6 +672,7 @@ int main(int argc,char**argv){
             while(read(inFD[q],&ev,sizeof(ev))==sizeof(ev)){
                 if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
               }}
+        PT_B(0);
         glBindFramebuffer(GL_FRAMEBUFFER,fbo);glEnable(GL_DEPTH_TEST);
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 
@@ -669,7 +682,9 @@ int main(int argc,char**argv){
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,envTex);
         glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        PT_E(0);
 
+        PT_B(1);
         glUseProgram(waterP);
         glUniformMatrix4fv(wu_p,1,GL_FALSE,proj);glUniformMatrix4fv(wu_v,1,GL_FALSE,view);
         glUniform1f(wu_t,t);glUniform3f(wu_c,eye[0],eye[1],eye[2]);
@@ -677,6 +692,7 @@ int main(int argc,char**argv){
         glBindBuffer(GL_ARRAY_BUFFER,vbo[8]);
         glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,24,(void*)0);glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,24,(void*)(12));
         glEnableVertexAttribArray(1);glDrawArrays(GL_TRIANGLES,0,m_water.nv);
+        PT_E(1);
 
         int ni=0;
         for(int i=0;i<N_STEPS;i++){float a=i*0.28f+t*0.15f;items[ni].z=-3.4f+3.1f*sinf(a);items[ni].kind=0;items[ni].idx=i;ni++;}
@@ -699,6 +715,7 @@ int main(int argc,char**argv){
         glUniform1f(s_refl,1.0f);
         /* reflections: mirrored copies paint onto the water surface itself,
            so they bypass depth (real objects drawn after re-occlude them) */
+        PT_B(2);
         glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);
         for(int k=0;k<ni;k++){if(items[k].kind==6)continue;
             if(items[k].kind==0||items[k].kind==3||items[k].kind==4)continue; // skip small-object reflections
@@ -709,6 +726,8 @@ int main(int argc,char**argv){
             glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
             glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
         glEnable(GL_DEPTH_TEST);glDepthMask(GL_TRUE);
+        PT_E(2);
+        PT_B(3);
         glUniform1f(s_refl,0.0f);
         for(int k=0;k<ni;k++){
             float mat,obj;int mi2=imodel(&items[k],t,model,&mat,&obj);
@@ -718,7 +737,9 @@ int main(int argc,char**argv){
             glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
             if(mi2==7)glDrawArrays(GL_LINES,0,m_wire.nv);
             else glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
+        PT_E(3);
 
+        PT_B(4);
         glUseProgram(lblP);
         glUniformMatrix4fv(l_p,1,GL_FALSE,proj);glUniformMatrix4fv(l_v,1,GL_FALSE,view);
         for(int i=0;i<3;i++){const LabelTex*L=&labels[i];
@@ -731,17 +752,23 @@ int main(int argc,char**argv){
             glBindTexture(GL_TEXTURE_2D,lblTex[i]);
             if(i==sel)glUniform3f(l_col,1.0f,0.55f+0.20f*sinf(t*5.0f),0.15f);else glUniform3f(l_col,0.95f,0.95f,1.0f);
             glDrawArrays(GL_TRIANGLE_STRIP,0,4);}
+        PT_E(4);
+        PT_B(5);
         ui_draw(proj,view,lblP);
+        PT_E(5);
         /* present: blit FBO color to the scanout surface */
+        PT_B(6);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);
         glUseProgram(blitP);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,fboTex);
         glBindBuffer(GL_ARRAY_BUFFER,skyVbo);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glEnableVertexAttribArray(0);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        PT_E(6);
         if(f==0){GLenum e;int n=0;while((e=glGetError())!=GL_NO_ERROR&&n<8){printf("GLERR 0x%x\n",e);n++;}}
         if(!scanout)glFinish();
         if(scanout){
+            if(serial)glFinish();/* T1 --serial: serialize before present so runs are comparable */
             double ts0=mono();eglSwapBuffers(dpy,surf);tswap=mono()-ts0;/* T1 */
             struct gbm_bo*bo=gbm_surface_lock_front_buffer(gs);
             if(bo){uint32_t fb=0;int found=0;
@@ -799,6 +826,14 @@ int main(int argc,char**argv){
                 ring_stat(fslep,rn,&lmn,&lav,&lp9,&lmx);
                 fprintf(stderr,"timing %df avg/p95 ms: cpu %.2f/%.2f swap %.2f/%.2f setplane %.2f/%.2f sleep %.2f/%.2f\n",
                         NRING,cav*1000,cp9*1000,sav*1000,sp9*1000,pav*1000,pp9*1000,lav*1000,lp9*1000);
+                if(pass_time){
+                    static const char*nm[NPASS]={"sky","water","refl","scene","lbl","ui","blit"};
+                    char buf[256];int off=0;
+                    for(int q=0;q<NPASS;q++){double m2,a2,p2,x2;
+                        ring_stat(pring[q],prn[q],&m2,&a2,&p2,&x2);
+                        off+=snprintf(buf+off,sizeof(buf)-off,"%s %.1f/%.1f ",nm[q],a2*1000,p2*1000);}
+                    fprintf(stderr,"passes %df avg/p95 ms: %s\n",NRING,buf);
+                }
                 if(scanout&&!verdict_done){
                     verdict_done=1;
                     double sw[NRING],sp[NRING];
