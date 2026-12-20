@@ -1,0 +1,394 @@
+# PERF_PLAN.md — GPU optimization plan for the Pi Zero W Y2K desktop
+
+Written for an AI coding agent (opencode) working **on the Pi itself**. Implement the
+steps **in order, one commit per step**, benchmark each one on real VideoCore IV
+hardware, and **keep a step only if it improves FPS with no visual regression**.
+
+Base: branch `perf/gpu-optimization-plan`, created from `main` @ `61843d5`.
+All file paths, symbols and line numbers below were checked against `scene.c`,
+`ui.h` and `y2k-desktop.service` at `61843d5`. Line numbers drift as you edit, so
+re-find code by symbol name (`grep -n`) after the first change.
+
+---
+
+## 0. Baseline & benchmarking protocol
+
+### Hardware / stack
+- Raspberry Pi Zero W: BCM2835, single-core ARM11 (ARMv6) at 1 GHz, 512 MB RAM.
+- VideoCore IV GPU, GLES2 through Mesa, GBM/EGL, no X11.
+- KMS scanout: the app borrows fbcon's active CRTC/plane and presents with
+  `drmModeSetPlane` (`--scanout --nosetcrtc`), which scales the render buffer to the
+  1080p CRTC. See `STATUS.md` for why `drmModeSetCrtc` must never be used here.
+- Main sources: `scene.c` (renderer + presenter), `ui.h` (keyboard UI panels).
+
+### Current baseline (measured on this Pi, recorded in `y2k-desktop.service`)
+| Build / flags | FPS |
+|---|---|
+| 1080p, `--fps_ms 33` | 6.8 |
+| 1080p, `--fps_ms 0` | 9.3 |
+| 720p scaled to 1080p, `--fps_ms 33` | 9.8 |
+| **720p scaled to 1080p, `--fps_ms 0` (current service)** | **19.0** |
+
+- CPU is only ~8% (`STATUS.md`): the scene is **GPU fill-rate bound**. CPU-side
+  micro-optimizations will barely move FPS; full-screen passes and per-fragment
+  shader cost are what matter.
+- Service command (`y2k-desktop.service:38`):
+  `/usr/local/bin/scene720 --scanout --nosetcrtc --select 1 --fps_ms 0`
+
+### Build command (on the Pi)
+The deployed binary renders at 1280x720 (see the `y2k-desktop.service` comment), so
+build with `-DW=1280 -DH=720`:
+
+```sh
+cd ~/src   # wherever this checkout lives
+gcc -O2 -ffast-math -I/usr/include/libdrm -DW=1280 -DH=720 scene.c \
+    -o /tmp/scene720.perf -lEGL -lGLESv2 -lgbm -lm -ldrm
+```
+
+- `-O2 -ffast-math`: the README/STATUS build lines have no optimization flag (i.e. `-O0`).
+  Use the same flags for **every** benchmark, including the baseline re-measurement,
+  so build flags are not a hidden variable. (Measure the `-O0` vs `-O2` difference once
+  and note it.)
+- **Do NOT add `-mfpu=neon`**: the ARM11 has no NEON.
+- Always pass `-DW`/`-DH`; without them the defaults are 640x360 (`scene.c:39-44`).
+- Do not overwrite the installed `/usr/local/bin/scene720` until a step is accepted;
+  test from `/tmp/scene720.perf`.
+
+### How to measure
+1. Stop the service so it releases DRM master:
+   `sudo systemctl stop y2k-desktop`
+2. Run the test binary with the service's flags:
+   `sudo /tmp/scene720.perf --scanout --nosetcrtc --select 1 --fps_ms 0 2>&1 | tee /tmp/perf.log`
+   Let it run at least 60 s, then stop it (Ctrl-C / SIGTERM is fine for measurement).
+3. Read the periodic line printed every ~5 s by the block at `scene.c:750-766`:
+   `perf <frames> frames <t>s = <fps> fps wall | frame min/max <a>/<b> ms`
+   - **Caveat:** the printed FPS is the **cumulative average since start**
+     (`(f+1)/(tn-t0)`), and min/max are since start too. Ignore the first report
+     (startup), then compute the interval FPS between two consecutive reports:
+     `interval_fps = (frames2 - frames1) / (t2 - t1)`.
+     Average 4+ intervals.
+   - Also watch `journalctl -u y2k-desktop -b` when testing via the service.
+4. Visual check: keep a reference capture of the baseline (photo of the TV, or run
+   without `--scanout` for a fixed frame count and compare the `/tmp/scene.ppm`
+   written at exit, `scene.c:774-779`; use the same frame count / time base).
+   Check: sky colours/banding, water and reflections, chrome/marble shading, object
+   silhouettes (missing faces = winding/culling bug), depth ordering (objects poking
+   through each other), labels and UI panels.
+5. Restart the service afterwards: `sudo systemctl start y2k-desktop`.
+
+### Rules
+- One step = one commit, message like `perf: step N - <what>`.
+- Record every step in the results table at the bottom.
+- Keep a step only if interval FPS improves beyond run-to-run noise (~0.3 fps) **and**
+  visuals match. Otherwise `git revert` that commit (or reset it) and note "reverted".
+- If a step is reverted, later steps must still build on the kept state.
+
+---
+
+## Step 0 — Decouple animation time from FPS (do this FIRST)
+
+**Where:** `scene.c:631`: `float t=1.0f+f*0.016f;` inside the frame loop (`scene.c:630`).
+
+**Problem:** animation time advances 0.016 per *rendered frame*, not per second. At
+19 fps the animation runs at ~0.32x the intended speed, and every FPS gain from the
+later steps speeds the animation up, which makes before/after visual comparisons
+misleading.
+
+**Change:** drive `t` from wall-clock time using `mono()` (`scene.c:386-389`,
+`CLOCK_MONOTONIC`). `t0` is captured at `scene.c:629`:
+
+```c
+float t=1.0f+(float)(mono()-t0);   /* seconds, independent of frame rate */
+```
+
+This keeps the original "60 fps-frame" pacing as real-time pacing.
+
+**Verify:** FPS unchanged (expected), animation speed now constant. **Keep Step 0
+even though it does not raise FPS**: it is a correctness prerequisite, and the
+"keep only if FPS improves" rule does not apply to it. From here on, compare motion
+speed across steps freely. Note: after this change the offscreen `/tmp/scene.ppm`
+depends on elapsed wall time rather than frame index, so compare captures by eye.
+Commit.
+
+---
+
+## Step 1 — Render directly to the window surface (drop the offscreen FBO + full-screen blit)
+
+**Where:**
+- `scene.c:450`: EGL config attribs `ca[]` request RGB8 but **no `EGL_DEPTH_SIZE`**.
+- `scene.c:456`: `gbm_surface_create(..., GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING)`.
+- `scene.c:562-585`: creates `fbo`, `fboTex` (RGBA8 WxH), `fboDep` (depth16 WxH) and the
+  pass-through `blitP` program. Comment: "offscreen FBO with real depth".
+- `scene.c:636`: `glBindFramebuffer(GL_FRAMEBUFFER,fbo)`.
+- `scene.c:708-714`: binds framebuffer 0 and draws a full-screen quad sampling `fboTex`.
+
+**Why it costs:** every frame writes the full scene to the FBO, then reads that
+texture and writes the scanout buffer again: roughly two extra full-screen memory
+passes per frame on a fill-bound GPU.
+
+**Change:**
+1. Add depth to the config: in `ca[]` (`scene.c:450`) add `EGL_DEPTH_SIZE,16` before `EGL_NONE`.
+2. After `eglChooseConfig` (`scene.c:451`), verify the chosen config really has depth:
+   ```c
+   EGLint depth_bits=0, vid=0;
+   eglGetConfigAttrib(dpy,cfg,EGL_DEPTH_SIZE,&depth_bits);
+   eglGetConfigAttrib(dpy,cfg,EGL_NATIVE_VISUAL_ID,&vid);
+   fprintf(stderr,"egl config: depth=%d native_visual=0x%x\n",depth_bits,vid);
+   ```
+   Also check `n>0`. If `depth_bits==0`, **stop and keep the FBO path** (try
+   `EGL_DEPTH_SIZE,24`); record "not supported".
+   Also check `vid` is compatible with `GBM_FORMAT_XRGB8888` (it should be
+   `GBM_FORMAT_XRGB8888` or `ARGB8888`); a mismatch can make surface creation fail.
+3. Bind the default framebuffer instead of the FBO at `scene.c:636`:
+   `glBindFramebuffer(GL_FRAMEBUFFER,0)`.
+4. Remove the blit at `scene.c:708-714`. Then remove the now-unused FBO setup at
+   `scene.c:562-585` (`blitP`, `fbo`, `fboTex`, `fboDep`, `blitT`).
+   Keep `skyVbo` (`scene.c:560-561`): the sky quad uses it.
+
+**Verify:**
+- Log shows depth >= 16.
+- Depth testing still works: objects correctly occlude each other and the water;
+  no painter's-algorithm artefacts (the reason the FBO was added, comment at 562-563).
+- Reflections still paint on the water (reflection pass disables depth at 675).
+- Labels/UI unchanged. Present still works (`setplane ok` in the log).
+- FPS should rise. Keep only if it does and visuals match.
+
+---
+
+## Step 2 — Bake the static sky once at startup
+
+**Where:**
+- `SKY_VS`/`SKY_FS` `scene.c:294-301`; per-fragment `envS()` with `atan`/`asin` at `scene.c:284`.
+- Sky draw `scene.c:639-644`.
+- Camera is fixed: `eye`/`ctr` set once at `scene.c:608`, `fwd`/`rs`/`us` computed once at
+  `scene.c:611-618`. The sky shader has no `u_time`. So the sky image is identical every frame.
+
+**Change:**
+1. At startup (after programs and env textures are ready, and after `fwd`/`rs`/`us` are
+   computed), render the sky **once** into a `W x H` texture `skyBakeTex`:
+   - Create a temporary FBO with a colour texture (`GL_RGB` + `GL_UNSIGNED_SHORT_5_6_5`
+     to save bandwidth/memory, or `GL_RGBA`), no depth needed.
+   - Bind it, set viewport `W x H`, draw the existing sky quad with `skyP` exactly as
+     `scene.c:639-644` does (including `grade()`, so dithering is baked in too).
+   - `glFinish()`, delete the temporary FBO. Restore framebuffer 0.
+   - Texture params: `GL_NEAREST` min/mag (1:1 blit), clamp to edge.
+2. Each frame, instead of the procedural sky, draw the full-screen quad with a
+   trivial textured program (same as the old blit shader at `scene.c:577`:
+   `uv=pos*0.5+0.5; gl_FragColor=texture2D(uTex,uv);`).
+3. If Step 1 was reverted and the scene still renders into the old FBO, bake into the
+   temporary FBO the same way; nothing else changes.
+
+**Verify:** sky looks the same (gradient, sun, clouds, dither). Watch for vertical
+flip: the bake and the replay quad must use the same orientation (both in FBO/window
+coordinates, no y flip). FPS should rise. Commit if kept.
+
+---
+
+## Step 3 — Draw the sky last, at far depth, to kill sky overdraw
+
+**Where:** `scene.c:636-652`: clear, sky (639-644), then water (646-652), then objects.
+The sky shades every pixel, and then the water (a 60-unit plane, `mesh_water(&m_water,32,60.0f)`
+at `scene.c:413`) and the meshes overwrite much of it.
+
+**Note:** `SKY_VS` currently puts the sky at `z=0.999` (`scene.c:294`:
+`gl_Position=vec4(pos,0.999,1.0)`), not 1.0.
+
+**Change:**
+1. Move the sky draw so it happens **after** the opaque objects (`scene.c:686-693`) and
+   **before** the labels (`scene.c:695`).
+2. Put the sky at the far plane and let depth reject covered pixels:
+   - In the sky/baked-sky vertex shader use `gl_Position=vec4(pos,1.0,1.0);` (z = 1.0).
+   - Before drawing it: `glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_FALSE);`
+   - After drawing it: `glDepthMask(GL_TRUE); glDepthFunc(GL_LESS);` (restore defaults).
+   - `GL_LEQUAL` is required at z = 1.0: background pixels still hold the clear depth
+     1.0, and `GL_LESS` would reject them (sky would vanish).
+3. Reflections (`scene.c:675-683`) are painted with depth writes off onto the water,
+   but the water itself wrote depth, so the far sky fails the depth test there and
+   reflections survive. Confirm visually.
+
+**Interaction with Step 2:** if the sky is already a cheap baked textured quad, this
+step saves only a cheap texture blit over covered pixels, so the gain may be small.
+Still worth measuring; revert if it doesn't help.
+
+**Verify:** no sky bleeding over water/objects, no missing sky at edges, labels and UI
+on top. Commit if kept.
+
+---
+
+## Step 4 — Replace per-fragment `atan`/`asin` env lookups with a GLES2 cubemap
+
+**Where:**
+- `ENVSAMP` macro `scene.c:282-285`: `uniform sampler2D uEnv;` and
+  `envS()` computes `atan(r.z,r.x)` and `asin(r.y)` per lookup.
+- Used per fragment by the marble branch in `SCENE_FS` (`scene.c:330`) and by
+  `WATER_FS` (`scene.c:346`). Also used per vertex by `SCENE_VS` (`scene.c:311`, `scene.c:321`)
+  and per fragment by `SKY_FS` (`scene.c:298`, irrelevant if Step 2 baked the sky).
+- Two env textures: `envTex` (plain, `bake_env(0)`) and `envTexS` (with silhouettes,
+  `bake_env(1)`), `scene.c:528-529`, uploaded at `scene.c:534-541`.
+  Sky and water bind `envTex` (`scene.c:642`, `scene.c:649`); the scene binds `envTexS`
+  (`scene.c:671`).
+
+**Change:**
+1. Build a cubemap on the CPU from each baked equirect image (`ENVW=512`, `ENVH=256`,
+   `scene.c:46-47`). For each cube face and each texel, compute the direction, convert
+   it to equirect UV with the **same formula** `envS()` uses, and bilinearly sample the
+   equirect image (wrap in U, clamp in V).
+   Face size: 128x128 or 256x256 per face is plenty.
+   Standard GL cube-map direction for face coords `s,t` in [-1,1]
+   (`s = 2*(x+0.5)/N - 1`, `t = 2*(y+0.5)/N - 1`):
+
+   | Face target | Direction (x, y, z) |
+   |---|---|
+   | `GL_TEXTURE_CUBE_MAP_POSITIVE_X` | ( 1, -t, -s) |
+   | `GL_TEXTURE_CUBE_MAP_NEGATIVE_X` | (-1, -t,  s) |
+   | `GL_TEXTURE_CUBE_MAP_POSITIVE_Y` | ( s,  1,  t) |
+   | `GL_TEXTURE_CUBE_MAP_NEGATIVE_Y` | ( s, -1, -t) |
+   | `GL_TEXTURE_CUBE_MAP_POSITIVE_Z` | ( s, -t,  1) |
+   | `GL_TEXTURE_CUBE_MAP_NEGATIVE_Z` | (-s, -t, -1) |
+
+   Equirect lookup (matching `scene.c:284`):
+   `u = atan2(z, x)/(2*pi) + 0.5`, `v = asin(clamp(y/|d|,-1,1))/pi + 0.5`.
+   Mind the image row convention: `bake_env` writes row `j` with
+   `v=(j+0.5f)/ENVH` (`scene.c:82`), and GL texture row 0 is v=0, so keep the same
+   orientation as the current `glTexImage2D` upload (`scene.c:540`).
+2. Upload with `glBindTexture(GL_TEXTURE_CUBE_MAP, ...)` and
+   `glTexImage2D(<face target>, 0, GL_RGBA, N, N, 0, GL_RGBA, GL_UNSIGNED_BYTE, face)`
+   for all six faces. Parameters: `GL_LINEAR` min/mag,
+   `GL_CLAMP_TO_EDGE` for S and T (GLES2 has no seamless cubemap filtering, so check
+   for faint seams along face edges in reflections).
+3. In `ENVSAMP`, change to:
+   ```glsl
+   uniform samplerCube uEnv;
+   vec3 envS(vec3 r){ return textureCube(uEnv, r).rgb; }
+   ```
+   `textureCube` takes the direction directly; no trig needed. Keep the uniform name
+   `uEnv` so the lookups at `scene.c:598-602` still work.
+4. Bind with `GL_TEXTURE_CUBE_MAP` instead of `GL_TEXTURE_2D` at `scene.c:642`,
+   `scene.c:649`, `scene.c:671` (unit 0). Marble texture stays on unit 1.
+
+**Caveat:** `SCENE_VS` samples `uEnv` in the **vertex** shader (chrome `scene.c:311`,
+crystal `scene.c:321`). Vertex texture fetch is optional in GLES2; it works today with
+2D textures, but confirm cubemap sampling in the vertex shader compiles and renders on
+vc4. If it does not, move that chrome/crystal env lookup into `SCENE_FS` (pass the
+reflection vector as a varying).
+
+**Verify:** reflections on water, chrome crystals, marble and the orb match the
+baseline (orientation, mirrored left/right, seams). FPS should rise. Commit if kept.
+
+---
+
+## Step 5 — Enable back-face culling (after fixing inconsistent windings)
+
+**Where:** `scene.c:620`: `glDisable(GL_DEPTH_TEST);glDisable(GL_CULL_FACE);`
+Opaque object pass `scene.c:686-693`; reflection pass `scene.c:675-683`;
+water `scene.c:646-652`.
+
+**Winding audit (computed from the builders at `61843d5`; GL default front face is CCW):**
+
+| Mesh (builder) | Used for | Winding |
+|---|---|---|
+| pyramid (`mesh_pyramid`, `scene.c:151-161`) | centre pyramid | outward (CCW from outside); **open bottom** (no base face) |
+| sphere (`mesh_sphere`, `scene.c:162-181`) | orb, small orb | **inward** (all triangles CW from outside) |
+| box (`mesh_box`, `scene.c:189-203`) | staircase steps, one crystal | **mixed**: +y, -x, -z faces outward; +x, -y, +z faces inward |
+| torus (`mesh_torus`, `scene.c:204-213`) | crystal, `m_torus` | outward |
+| lathe (`mesh_lathe`, `scene.c:214-233`) | columns, statue | **inward** |
+| water (`mesh_water`, `scene.c:182-188`) | water plane | faces +Y (toward the camera) |
+| wire (`mesh_wire`, `scene.c:234-245`) | drawn with `GL_LINES` | n/a |
+
+So **do not just turn on `GL_CULL_FACE`**: it would delete visible faces of the
+spheres, lathes and half of every box.
+
+**Change:**
+1. Make every closed mesh consistently outward-wound by swapping two indices of each
+   inward triangle (or reversing the emitted vertex order): sphere, lathe, and the
+   +x/-y/+z faces of the box. Re-run a winding check (per triangle, face normal vs.
+   direction from mesh centre / face normal) on the Pi or host.
+2. Enable culling for the opaque pass: `glEnable(GL_CULL_FACE); glCullFace(GL_BACK);`
+   before `scene.c:686`. The pyramid is open at the bottom; check its reflection.
+3. Reflection pass (`scene.c:675-683`): `m_mirror()` (`scene.c:275`) flips Y, which
+   reverses winding. Either use `glCullFace(GL_FRONT)` for the reflection pass or leave
+   culling disabled there; restore `GL_BACK` afterwards.
+4. Water: culling is fine if enabled while it is drawn (front faces point up), but
+   check the horizon/far water.
+5. The wire torus is `GL_LINES`; culling does not affect lines.
+
+**Verify:** no missing faces on any object or its reflection, from the fixed camera.
+Expect a small-to-moderate gain. Commit if kept.
+
+---
+
+## Step 6 — Shader & clear quick wins (each can be its own commit)
+
+1. **Depth-only clear** — `scene.c:637`:
+   `glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);`
+   The sky covers every pixel, so use `glClear(GL_DEPTH_BUFFER_BIT);`.
+   If Step 3 draws the sky last, this is still fine because the sky fills every
+   remaining background pixel. Check for garbage pixels at the borders.
+2. **`mediump` in fragment shading** — `scene.c:325` declares
+   `uniform highp float u_refl; uniform highp vec3 u_cam; uniform highp float u_mat;`
+   and `varying highp vec3 vWorld; ... varying highp vec3 vNrm;`; the matching vertex
+   outputs are at `scene.c:305`. VC4 fragment `highp` is slower than `mediump`.
+   Change them to `mediump` (varyings must match between VS and FS) and inspect
+   marble veins/UVs, fresnel rims and reflection placement for precision artefacts.
+   Revert if anything shifts visibly.
+3. **Integer powers → multiplies**:
+   - `pow(fr,2.0)` at `scene.c:315`, `scene.c:320`, `scene.c:321`, `scene.c:329`, `scene.c:346` → `fr*fr`.
+   - `pow(fr,3.0)` at `scene.c:330` → `fr*fr*fr`.
+   - `pow(lam,8.0)` at `scene.c:321` → `l2=lam*lam; l2*l2*l2*l2`.
+   - **Keep** `pow(...,2.5)` (`scene.c:311`) and `pow(...,80.0)` (`scene.c:348`).
+   - Note: `pow(x,2.0)` differs from `x*x` for x < 0, but all these bases are
+     `1.0-max(dot,0.0)` or `max(dot,0.0)`, i.e. >= 0, so it is safe.
+
+**Verify** each sub-step separately; keep only those that help without visual change.
+
+---
+
+## Step 7 — Build & housekeeping
+
+1. **Build flags:** adopt `-O2 -ffast-math` in the documented build lines
+   (`README.md` "Build (on the Pi)", `STATUS.md` deploy command). No `-mfpu=neon`.
+   Expect little FPS change (GPU-bound), but faster startup bakes
+   (`bake_env` at `scene.c:528-529`) and CPU submission.
+2. **Skip the exit PPM dump in scanout mode** — `scene.c:774-779` reads pixels and
+   writes `/tmp/scene.ppm` byte by byte with `fputc`. Wrap it in `if(!scanout)`.
+   Shutdown only; not an FPS issue.
+3. **UI text batching (optional)** — `ui.h`: `ui_text` issues one
+   `glBufferSubData` + `glDrawArrays` per string (`ui.h:55-65`), the terminal draws 16
+   lines separately (`ui.h:253-257`), `ui_panel` flushes twice (`ui.h:86`, `ui.h:88`).
+   `ui_draw` returns immediately when no panel is open (`ui.h:196`), so this does not
+   affect the idle desktop. Only do this if open panels visibly lag.
+4. **`bootwatch.sh`** snapshots `ps` every 0.5 s for the first ~115 s of boot. If it
+   is enabled and diagnostics are finished: `sudo systemctl disable --now bootwatch.service`.
+   (It is not enabled by `install-heal.sh`; check with `systemctl is-enabled bootwatch`.)
+5. **Presentation warnings:**
+   - **Never** switch the present path to `drmModeSetCrtc` while fbcon owns the CRTC:
+     on kernel 6.18+rpt it parks the HDMI pixel clock and the TV goes "NO INPUT"
+     (`STATUS.md`, `scene.c:11-14`).
+   - Do **not** blindly replace `drmModeSetPlane` (`scene.c:739`) with
+     `drmModePageFlip`: legacy page flip refuses the RG16→XR24 format change, and the
+     current path is proven. Only experiment with a fallback back to `SetPlane` on
+     failure, and stop the service first so recovery is just a restart.
+   - Keep `--nosetcrtc` in the service.
+
+---
+
+## Results tracking
+
+Fill in on the Pi. FPS = average interval FPS from consecutive `perf ... fps wall`
+lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flags.
+
+| Step | FPS (720p→1080p) | Delta | Visual OK? | Kept? |
+|---|---|---|---|---|
+| Baseline (`61843d5`, as deployed) | 19.0 (recorded) | — | yes | — |
+| Baseline re-measured (with `-O2 -ffast-math`) | | — | | — |
+| 0 — wall-clock animation time | | | | |
+| 1 — direct rendering, drop FBO + blit | | | | |
+| 2 — bake static sky | | | | |
+| 3 — sky last at far depth (LEQUAL) | | | | |
+| 4 — cubemap env lookups | | | | |
+| 5 — back-face culling (fixed windings) | | | | |
+| 6a — depth-only clear | | | | |
+| 6b — mediump fragment varyings/uniforms | | | | |
+| 6c — integer pow → multiplies | | | | |
+| 7 — build flags / housekeeping | | | | |
+| **Final** | | | | |
