@@ -9,6 +9,7 @@
 #define UI_H
 #include <strings.h>
 #include <time.h>
+#include <math.h>
 #include "font_data.h"
 #include "keymap.h"
 #include "wgctl.h"
@@ -18,12 +19,13 @@ static int mm_sel=0, mt_sel=0, mvol=7;
 static char mtracks[24][48]; static int ntracks=0;
 
 static WgApp wg;
-static int wg_sel=0, wg_top=0;
+static int wg_sel=0, wg_top=0, wg_on_exit=0;
 static KmState ui_km;
 
-static GLuint ui_prog=0, ui_tex_prog=0, ui_font=0, ui_vbo=0, ui_tvbo=0;
+static GLuint ui_prog=0, ui_tex_prog=0, ui_fill_prog=0, ui_font=0, ui_vbo=0, ui_tvbo=0, ui_cvbo=0;
 static int ui_colU=0, ui_pU=0, ui_vU=0;
 static int ui_tP=0, ui_tV=0, ui_tTex=0;
+static int ui_fP=0, ui_fV=0;
 static float ui_z=6.05f;
 static float ui_alpha=1.0f;
 #define UI_VF (1600*6*5)
@@ -32,6 +34,9 @@ static float ui_alpha=1.0f;
 #define UI_TVF (UI_MAX_GLYPHS*6*8)
 static float ui_tbuf[UI_TVF];
 static int ui_tn=0;
+/* EXIT cone: 20 side triangles, 6 floats per vertex (x,y,z,r,g,b) */
+#define UI_CONE_SEG 20
+static float ui_cone_v[UI_CONE_SEG*3*6];
 
 static void ui_quad(float x0,float y0,float x1,float y1,float z,
                     float r,float g,float b,float*vb,int*vi){
@@ -73,6 +78,36 @@ static void ui_text_flush(float*proj,float*view){
     glDrawArrays(GL_TRIANGLES,0,ui_tn/8);
     ui_tn=0;
     glDisableVertexAttribArray(2);
+}
+/* low-poly shaded cone for the EXIT button: 20 side triangles, one draw call */
+static void ui_cone(float cx,float by,float cz,float radius,float height,float ang,float r,float g,float b){
+    const float lx=-0.35f,ly=0.55f,lz=0.75f;/* fixed light direction (normalized below) */
+    const float ll=sqrtf(lx*lx+ly*ly+lz*lz);
+    const float dx=lx/ll,dy=ly/ll,dz=lz/ll;
+    const float step=6.2831853f/(float)UI_CONE_SEG;
+    for(int i=0;i<UI_CONE_SEG;i++){
+        float a0=ang+(float)i*step, a1=ang+(float)(i+1)*step;
+        float x0=cx+radius*cosf(a0), z0=cz+radius*sinf(a0);
+        float x1=cx+radius*cosf(a1), z1=cz+radius*sinf(a1);
+        float am=ang+((float)i+0.5f)*step;
+        float nx=height*cosf(am), ny=radius, nz=height*sinf(am);/* outward face normal */
+        float nl=sqrtf(nx*nx+ny*ny+nz*nz);
+        float d=(nx*dx+ny*dy+nz*dz)/nl; if(d<0.0f)d=0.0f;
+        float lit=0.32f+0.68f*d;
+        float v[3][6]={{x0,by,z0,r*lit,g*lit,b*lit},
+                       {x1,by,z1,r*lit,g*lit,b*lit},
+                       {cx,by+height,cz,r*lit,g*lit,b*lit}};
+        for(int k=0;k<3;k++)for(int m=0;m<6;m++)ui_cone_v[i*18+k*6+m]=v[k][m];
+    }
+    glUseProgram(ui_fill_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindBuffer(GL_ARRAY_BUFFER,ui_cvbo);
+    glBufferSubData(GL_ARRAY_BUFFER,0,sizeof(ui_cone_v),ui_cone_v);
+    glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,24,(void*)0);
+    glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,24,(void*)(12));
+    glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDrawArrays(GL_TRIANGLES,0,UI_CONE_SEG*3);
 }
 static void ui_flush(float*proj,float*view,int*vi,float r,float g,float b,GLuint prog,float*vb){
     if(!*vi)return;
@@ -118,14 +153,16 @@ static void ui_tick(double now){
     wg.refresh_enabled=(ui_state==2||ui_state==3)?1:0;
     if((ui_state>=2&&ui_state<=4)||wg_is_busy(&wg)) wg_tick(&wg,now);
     int n=wg.model.npeers;
-    if(n>0){
+    if(n<=0){
+        /* EXIT is the only item and stays selected across refreshes */
+        wg_sel=0; wg_top=0; wg_on_exit=1;
+    }else{
         if(wg_sel<0)wg_sel=0;
         if(wg_sel>n-1)wg_sel=n-1;
         int maxtop=n-6; if(maxtop<0)maxtop=0;
         if(wg_top<0)wg_top=0;
         if(wg_top>maxtop)wg_top=maxtop;
-    }else{
-        wg_sel=0; wg_top=0;
+        /* wg_on_exit preserved: EXIT stays selected when the count changes */
     }
     if(ui_state==3&&n==0) ui_state=2;
 }
@@ -167,6 +204,21 @@ static void ui_init(void){
     }
     glGenBuffers(1,&ui_tvbo);glBindBuffer(GL_ARRAY_BUFFER,ui_tvbo);
     glBufferData(GL_ARRAY_BUFFER,UI_TVF*sizeof(float),NULL,GL_DYNAMIC_DRAW);
+    /* vertex-color fill program for the EXIT cone (aPos/aCol) */
+    {
+        const char*fvs="attribute vec3 aPos;attribute vec3 aCol;uniform mat4 uProj,uView;"
+            "varying vec3 vCol;void main(){vCol=aCol;gl_Position=uProj*uView*vec4(aPos,1.0);}";
+        const char*ffs="precision mediump float;varying vec3 vCol;"
+            "void main(){gl_FragColor=vec4(vCol,1.0);}";
+        GLuint fv=glCreateShader(GL_VERTEX_SHADER);glShaderSource(fv,1,&fvs,NULL);glCompileShader(fv);
+        GLuint ff=glCreateShader(GL_FRAGMENT_SHADER);glShaderSource(ff,1,&ffs,NULL);glCompileShader(ff);
+        ui_fill_prog=glCreateProgram();
+        glBindAttribLocation(fv,0,"aPos");glBindAttribLocation(fv,1,"aCol");
+        glAttachShader(ui_fill_prog,fv);glAttachShader(ui_fill_prog,ff);glLinkProgram(ui_fill_prog);
+        ui_fP=glGetUniformLocation(ui_fill_prog,"uProj");ui_fV=glGetUniformLocation(ui_fill_prog,"uView");
+    }
+    glGenBuffers(1,&ui_cvbo);glBindBuffer(GL_ARRAY_BUFFER,ui_cvbo);
+    glBufferData(GL_ARRAY_BUFFER,sizeof(ui_cone_v),NULL,GL_DYNAMIC_DRAW);
     /* scan ~/music */
     DIR*d=opendir("/home/carl/music");
     if(d){struct dirent*e;
@@ -233,7 +285,7 @@ static void ui_key(int code,int value,int*sel){
         else if(code==KEY_RIGHT)*sel=(*sel+1)%3;
         else if(code==KEY_ENTER||code==KEY_SPACE){
             if(*sel==0)ui_state=1;
-            else if(*sel==1){wg_open(&wg);wg_sel=0;wg_top=0;ui_state=2;}
+            else if(*sel==1){wg_sel=0;wg_top=0;wg_on_exit=0;wg_open(&wg);ui_state=2;}
         }
         return;
     }
@@ -248,16 +300,25 @@ static void ui_key(int code,int value,int*sel){
     if(ui_state==2){
         int n=wg.model.npeers;
         if((code==KEY_UP||code==KEY_DOWN)&&(value==1||value==2)){
-            if(n<=0)return;
-            if(code==KEY_UP){if(wg_sel>0)wg_sel--;}
-            else{if(wg_sel<n-1)wg_sel++;}
-            if(wg_sel<wg_top)wg_top=wg_sel;
-            if(wg_sel>=wg_top+6)wg_top=wg_sel-5;
+            if(n<=0)return; /* EXIT only: already selected */
+            if(wg_on_exit){
+                if(code==KEY_UP){wg_on_exit=0;wg_sel=n-1;}
+                /* Down stays on EXIT */
+            }else if(code==KEY_UP){
+                if(wg_sel>0)wg_sel--;
+            }else{
+                if(wg_sel<n-1)wg_sel++;
+                else wg_on_exit=1;
+            }
+            if(!wg_on_exit){
+                if(wg_sel<wg_top)wg_top=wg_sel;
+                if(wg_sel>=wg_top+6)wg_top=wg_sel-5;
+            }
             return;
         }
         if(value!=1)return;
         if(code==KEY_ESC){ui_state=0;return;}
-        if(code==KEY_ENTER){if(n>0)ui_state=3;return;}
+        if(code==KEY_ENTER){if(wg_on_exit||n==0)ui_state=0;else ui_state=3;return;}
         if(code==KEY_T){wg_toggle(&wg);return;}
         if(code==KEY_E){
             if(wg_editor_open(&wg)){ui_state=4;km_init(&ui_km);}
@@ -270,7 +331,7 @@ static void ui_key(int code,int value,int*sel){
         return;
     }
 }
-static void ui_draw(float*proj,float*view){
+static void ui_draw(float*proj,float*view,float t){
     if(ui_state==0)return;
     float vb[UI_VF];int vi=0;
     const float z=6.0f, px=-3.3f, py=0.3f, pw=6.6f, ph=4.0f;
@@ -324,15 +385,7 @@ static void ui_draw(float*proj,float*view){
             ui_text(line,tx,ty-0.68f,sc*0.9f,0.72f,0.82f,0.92f);
         }
         int n=wg.model.npeers;
-        if(n>0){
-            if(wg_sel<0)wg_sel=0;
-            if(wg_sel>n-1)wg_sel=n-1;
-            if(wg_sel<wg_top)wg_top=wg_sel;
-            if(wg_sel>=wg_top+6)wg_top=wg_sel-5;
-            int maxtop=n-6; if(maxtop<0)maxtop=0;
-            if(wg_top<0)wg_top=0;
-            if(wg_top>maxtop)wg_top=maxtop;
-        }else{wg_sel=0;wg_top=0;}
+        int exit_sel=wg_on_exit||n==0; /* selection/scroll clamps live in ui_tick */
         float ry=3.05f;
         if(n==0){
             ui_text("(no peers)",tx,ry,sc,0.6f,0.65f,0.75f);
@@ -346,19 +399,28 @@ static void ui_draw(float*proj,float*view){
                 wg_fmt_bytes(p->rx,rx,sizeof rx);
                 wg_fmt_bytes(p->tx,txs,sizeof txs);
                 snprintf(line,sizeof line,"%c %-10.10s %-16.16s %-11.11s %s / %s",
-                         i==wg_sel?'>':' ',label,
+                         i==wg_sel&&!exit_sel?'>':' ',label,
                          p->allowed[0]?p->allowed:"-",ago,rx,txs);
-                int sel=i==wg_sel;
+                int sel=i==wg_sel&&!exit_sel;
                 ui_text(line,tx,ry,sc,sel?1.0f:0.78f,sel?0.85f:0.82f,sel?0.55f:0.90f);
                 ry-=0.26f;
             }
         }
+        /* EXIT button: marker + label + spinning mint cone, bottom band */
+        ui_text(exit_sel?"> ":"  ",tx,1.20f,sc,
+                exit_sel?1.0f:0.78f,exit_sel?0.85f:0.82f,exit_sel?0.55f:0.90f);
+        ui_text("EXIT",tx+0.72f,1.20f,sc,
+                exit_sel?1.0f:0.78f,exit_sel?0.85f:0.82f,exit_sel?0.55f:0.90f);
+        glUseProgram(ui_fill_prog);
+        glUniformMatrix4fv(ui_fP,1,GL_FALSE,proj);
+        glUniformMatrix4fv(ui_fV,1,GL_FALSE,view);
+        ui_cone(tx+0.42f,1.03f,ui_z+0.18f,0.13f,0.36f,0.6f*t,0.45f,1.0f,0.72f);
         if(wg.status[0]){
             snprintf(line,sizeof line,"%.78s",wg.status);
             ui_text(line,tx,0.90f,sc*0.9f,
                     wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f);
         }
-        ui_text("UP/DN PEER  ENTER DETAILS  T TOGGLE  E EDIT  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f);
+        ui_text("UP/DN SELECT  ENTER OPEN  T TOGGLE  E EDIT  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f);
         ui_text_flush(proj,view);
         return;
     }

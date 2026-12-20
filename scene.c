@@ -936,7 +936,7 @@ int main(int argc,char**argv){
             glDisable(GL_CULL_FACE);
             if(tg_ui){/* T2: --no-ui skips ui_draw */
             PT_B(5);
-            ui_draw(proj,view);
+            ui_draw(proj,view,t);
             PT_E(5);
             }
         } else if(pmode!=PM_TERM){
@@ -1051,7 +1051,7 @@ int main(int argc,char**argv){
             glDrawArrays(GL_TRIANGLE_STRIP,0,4);}
         PT_E(4);
         PT_B(5);
-        if(pmode==PM_DESK) ui_draw(proj,view);
+        if(pmode==PM_DESK) ui_draw(proj,view,t);
         PT_E(5);
         }
         }
