@@ -14,14 +14,16 @@ questions. This README is the map.
 | Path | What |
 |---|---|
 | `scene.c` | The desktop. All-in-one renderer + KMS scanout presenter. |
-| `ui.h` | Label/UI helpers shared by the scene. |
+| `ui.h` | Label/UI helpers, desktop orb selection, MUSIC panel, WireGuard panel/peer detail/config editor. |
+| `wg.h` | Pure WireGuard domain logic: config/dump parsing, model merge, formatters, raw editor buffer. |
+| `wgctl.h` | POSIX WireGuard controller: toggle, refresh, atomic save/apply/rollback. |
 | `term.h` | PTY + libvterm terminal core (no GL): spawn as `carl`, output pump, evdev key translation. |
 | `termdraw.h` | Terminal cell renderer: one shader, one dynamic VBO on the terminal cube face. |
 | `keymap.h` | Pure US-QWERTY evdev key mapping (host-testable). |
-| `font_data.h`, `labels_data.h` | Generated font/label texture data (build inputs). |
+| `font_data.h`, `labels_data.h` | Generated font/label texture data (build inputs); labels are MUSIC / WIREGUARD / TERMINAL. |
 | `genfont.py`, `genlabels.py` | Regenerate the above (PIL + Windows fonts). |
 | `font_atlas.png` | Output/reference for the font atlas. |
-| `tests/` | Host keymap test, Pi terminal smoke test, font atlas check. |
+| `tests/` | Host tests (`test_keymap`, `wg_test`), Pi smoke tests (terminal, `wgctl_smoke`), font atlas check. |
 | `y2k-desktop.service` | systemd unit: autostart the desktop at boot. |
 | `wifi-watchdog.sh/.service` | Reboots the Pi if wlan0 is dark 3x20s (self-heal). |
 | `install-heal.sh` | One-shot Pi setup: binary, watchdog, service, kernel.panic=10. |
@@ -81,6 +83,48 @@ not steal the display.
 renders offscreen (use with `--frames N --fps_ms 5` for deterministic captures).
 The font atlas includes box-drawing and block glyphs (U+2500-259F); regenerate
 it with `python genfont.py` (needs Cascadia Mono alongside Consolas).
+
+## WireGuard
+
+Select **WIREGUARD** on the desktop (middle orb, formerly MAIL) and press Enter
+to open the tunnel panel for `wg0`. Up/Down selects a peer, Enter opens peer
+details, T toggles the tunnel persistently (`systemctl enable wg-quick@wg0` +
+`restart` to bring it UP; `systemctl disable --now wg-quick@wg0` to bring it
+DOWN), E opens the raw config editor, Esc closes the panel.
+
+The panel shows tunnel state (UP/DOWN/transitioning), interface address/port,
+server public key, and peers (name from the first `#`/`;` comment in each
+`[Peer]` block, else the short public key; allowed IPs, last handshake, rx/tx).
+While open and UP it refreshes from `wg show all dump` every 2 s. Peer details
+show the full public key, allowed IPs, endpoint, handshake, transfer,
+keepalive, and preshared key set/none. Private and preshared key **values** are
+never shown in the panel, detail view, or status/error messages.
+
+### Config editor
+
+E opens `/etc/wireguard/wg0.conf` as raw text in a 10-row x 80-column viewport
+with scrolling and an amber block caret (the raw file, including key lines, is
+shown so it can be edited verbatim).
+
+- Type US-QWERTY text; Enter newline; Backspace/Delete; arrows, Home/End,
+  PageUp/PageDown; Tab is a no-op.
+- **Ctrl+S** validates (`wg-quick strip` on a temp copy), saves, and applies.
+  While the tunnel is UP the unit is restarted and the previous config is
+  rolled back if that fails; while DOWN the config is saved and starts on the
+  next UP. Status reports `SAVED (STARTS ON UP)`, `SAVED + APPLIED`,
+  `CONFIG INVALID: ...`, `APPLY FAILED - REVERTED: ...` or `REVERT FAILED`.
+- **Esc** goes back; with unsaved changes the first Esc warns
+  `UNSAVED - ESC AGAIN TO DISCARD` and a second Esc discards; any other key
+  clears the warning.
+- Caps: 128 lines, 159 characters per line, 16 KiB serialized; exceeding them
+  is refused without touching the file.
+- Files: previous config is backed up to `wg0.conf.bak`; the candidate is
+  written as `.wg0.tmp.conf` (the name must end in `.conf` for `wg-quick`),
+  mode 0600. Only one external command runs at a time.
+
+Offscreen renders: `scene.c --open 2` (panel), `--open 3` (peer detail),
+`--open 4` (editor), with `--frames N --fps_ms 5` (run as root to read the
+0600 config).
 
 ## Health checks
 
