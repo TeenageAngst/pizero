@@ -227,8 +227,10 @@ static void mesh_sphere(Mesh*m,int segs,int rings,float r){int vi=0,ii=0;
         float*tv[6]={v[0],v[2],v[1],v[1],v[2],v[3]};
         for(int k=0;k<6;k++){m->v[vi++]=tv[k][0];m->v[vi++]=tv[k][1];m->v[vi++]=tv[k][2];
                              m->v[vi++]=nx;m->v[vi++]=ny;m->v[vi++]=nz;}
-        m->idx[ii++]=base;m->idx[ii++]=base+1;m->idx[ii++]=base+2;
-        m->idx[ii++]=base+3;m->idx[ii++]=base+4;m->idx[ii++]=base+5;}
+        /* T7: audit found these inward-wound (normal e1xe2 is outward-facing,
+           winding e1xe2's reverse); swap so culling keeps the outside faces */
+        m->idx[ii++]=base;m->idx[ii++]=base+2;m->idx[ii++]=base+1;
+        m->idx[ii++]=base+3;m->idx[ii++]=base+5;m->idx[ii++]=base+4;}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_water(Mesh*m,int n,float size){int vi=0;float step=size/(float)n;unsigned seed=1;
     for(int i=0;i<n;i++)for(int j=0;j<n;j++){if(!VROOM(vi)){mesh_trunc=1;break;}
@@ -249,8 +251,17 @@ static void mesh_box(Mesh*m,float s){static const float nr[6][3]={{1,0,0},{-1,0,
                        {nx-ux-vx,ny-uy-vy,nz-uz-vz},{nx+ux-vx,ny+uy-vy,nz+uz-vz}};
         for(int k=0;k<4;k++){m->v[vi++]=c[k][0]*s;m->v[vi++]=c[k][1]*s;m->v[vi++]=c[k][2]*s;
                              m->v[vi++]=nx;m->v[vi++]=ny;m->v[vi++]=nz;}
-        m->idx[ii++]=base;m->idx[ii++]=base+2;m->idx[ii++]=base+1;
-        m->idx[ii++]=base;m->idx[ii++]=base+3;m->idx[ii++]=base+2;}
+        /* T7: audit found the two triangles of every face wound OPPOSITE to
+           each other, and half the faces inward overall. Compute u x v vs the
+           face normal and emit consistently outward for any face. */
+        float wx=uy*vz-uz*vy,wy=uz*vx-ux*vz,wz=ux*vy-uy*vx;
+        if(wx*nx+wy*ny+wz*nz>=0){
+            m->idx[ii++]=base;m->idx[ii++]=base+1;m->idx[ii++]=base+2;
+            m->idx[ii++]=base;m->idx[ii++]=base+2;m->idx[ii++]=base+3;
+        }else{
+            m->idx[ii++]=base;m->idx[ii++]=base+2;m->idx[ii++]=base+1;
+            m->idx[ii++]=base;m->idx[ii++]=base+3;m->idx[ii++]=base+2;
+        }}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_torus(Mesh*m,int su,int sv,float R,float r){int vi=0,ii=0;
     for(int i=0;i<=su;i++){if(!VROOM(vi)){mesh_trunc=1;break;}
@@ -279,8 +290,9 @@ static void mesh_lathe(Mesh*m,const float*prof,int np,int segs){int vi=0,ii=0;
         float*tv[6]={v0,v1,v2,v1,v3,v2};
         for(int k=0;k<6;k++){m->v[vi++]=tv[k][0];m->v[vi++]=tv[k][1];m->v[vi++]=tv[k][2];
                              m->v[vi++]=nx;m->v[vi++]=ny;m->v[vi++]=nz;}
-        m->idx[ii++]=base;m->idx[ii++]=base+1;m->idx[ii++]=base+2;
-        m->idx[ii++]=base+3;m->idx[ii++]=base+4;m->idx[ii++]=base+5;}
+        /* T7: inward-wound like the sphere; swap both triangles */
+        m->idx[ii++]=base;m->idx[ii++]=base+2;m->idx[ii++]=base+1;
+        m->idx[ii++]=base+3;m->idx[ii++]=base+5;m->idx[ii++]=base+4;}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_wire(Mesh*m,int su,int sv,float R,float r){int vi=0;
     for(int i=0;i<su;i++){if(!VROOM(vi)){mesh_trunc=1;break;}
@@ -790,6 +802,7 @@ int main(int argc,char**argv){
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         PT_E(0);/* T5: sky replay moved to after the opaque pass (PT_B(6) below) */
 
+        glEnable(GL_CULL_FACE);glCullFace(GL_BACK);/* T7: opaque culling; refl flips to FRONT */
         PT_B(1);
         if(tg_water){
         glUseProgram(waterP);
@@ -825,6 +838,7 @@ int main(int argc,char**argv){
            so they bypass depth (real objects drawn after re-occlude them) */
         PT_B(2);
         if(tg_refl){
+        glCullFace(GL_FRONT);/* T7: m_mirror flips winding */
         glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);
         for(int k=0;k<ni;k++){if(items[k].kind==6)continue;
             if(items[k].kind==0||items[k].kind==3||items[k].kind==4)continue; // skip small-object reflections
@@ -834,7 +848,7 @@ int main(int argc,char**argv){
             glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,24,(void*)0);glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,24,(void*)(12));
             glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
             glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
-        glEnable(GL_DEPTH_TEST);glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);glDepthMask(GL_TRUE);glCullFace(GL_BACK);
         }
         PT_E(2);
         PT_B(3);
@@ -848,6 +862,7 @@ int main(int argc,char**argv){
             if(mi2==7)glDrawArrays(GL_LINES,0,m_wire.nv);
             else glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
         PT_E(3);
+        glDisable(GL_CULL_FACE);/* T7: sky/labels/ui need no culling */
 
         if(tg_sky){/* T5: sky last at far depth - LEQUAL + depth-mask off so the
                       quad only paints background pixels (clear depth 1.0); water
