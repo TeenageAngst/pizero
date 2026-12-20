@@ -388,6 +388,24 @@ static double mono(void){
     return (double)ts.tv_sec+1e-9*(double)ts.tv_nsec;
 }
 
+/* T1 (Phase 7.0): per-frame instrumentation. Rings hold the last NRING
+   samples; stats sort the ring on report (p95 = index floor(0.95*n)). */
+#define NRING 120
+static int cmp_d(const void*a,const void*b){
+    double x=*(const double*)a,y=*(const double*)b;
+    return x<y?-1:(x>y?1:0);
+}
+/* min/avg/p95/max of the last min(rn,NRING) samples of a ring, seconds */
+static void ring_stat(const double*ring,int rn,double*mn,double*avg,double*p95,double*mx){
+    double tmp[NRING],s=0;int n=rn<NRING?rn:NRING;
+    if(n<=0){*mn=*avg=*p95=*mx=0;return;}
+    for(int q=0;q<n;q++)tmp[q]=ring[(rn-n+q)%NRING];
+    qsort(tmp,n,sizeof(double),cmp_d);
+    for(int q=0;q<n;q++)s+=tmp[q];
+    int i95=(int)(0.95*(double)n);if(i95>=n)i95=n-1;
+    *mn=tmp[0];*avg=s/n;*p95=tmp[i95];*mx=tmp[n-1];
+}
+
 int main(int argc,char**argv){
     int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0;
     double tfix=-1.0;/* T1: >=0 pins animation time t (deterministic A/B captures) */
@@ -629,11 +647,15 @@ int main(int argc,char**argv){
     printf("input devices: %d\n",inN);
 
     double t0=mono(),tPrev=t0,tLast=t0,fMin=1e9,fMax=0;
+    /* T1 rings: frame wall time, derived CPU, swap, setplane, sleep */
+    static double frt[NRING],fcpu[NRING],fswap[NRING],fsetp[NRING],fslep[NRING];
+    int rn=0,verdict_done=0;
     for(int f=0;f<frames;f++){
         /* T1: wall-clock animation time. The old 1+f*0.016 tied scene speed to
            frame rate (0.32x at 19 fps); now real-time regardless of fps.
            --tfix F pins t=F for deterministic visual A/B captures. */
         float t=(tfix>=0.0)?(float)tfix:(1.0f+(float)(mono()-t0));
+        double tswap=0,tsp=0,tslp=0;/* T1: this frame's component times */
         for(int q=0;q<inN;q++){struct input_event ev;
             while(read(inFD[q],&ev,sizeof(ev))==sizeof(ev)){
                 if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
@@ -720,7 +742,7 @@ int main(int argc,char**argv){
         if(f==0){GLenum e;int n=0;while((e=glGetError())!=GL_NO_ERROR&&n<8){printf("GLERR 0x%x\n",e);n++;}}
         if(!scanout)glFinish();
         if(scanout){
-            eglSwapBuffers(dpy,surf);
+            double ts0=mono();eglSwapBuffers(dpy,surf);tswap=mono()-ts0;/* T1 */
             struct gbm_bo*bo=gbm_surface_lock_front_buffer(gs);
             if(bo){uint32_t fb=0;int found=0;
                 for(int q=0;q<fbn;q++)if(fbc[q].b==bo){fb=fbc[q].fb;found=1;break;}
@@ -741,30 +763,62 @@ int main(int argc,char**argv){
                           720p build scales up to fill a 1080p panel instead of landing as a
                           1280x720 box in the corner. Identical to the old W,H behaviour when
                           the render size equals the active mode. */
+                          double tp0=mono();/* T1 */
                           int r=nosetcrtc?drmModeSetPlane(fd,kms_plane,kms_crtc,fb,0,0,0,present_w,present_h,0,0,(uint32_t)W<<16,(uint32_t)H<<16):drmModePageFlip(fd,kms_crtc,fb,0,NULL);
+                          tsp=mono()-tp0;
                             if(r==0&&nosetcrtc&&!sp_ok){sp_ok=1;fprintf(stderr,"setplane ok - presenting into borrowed crtc=%u plane=%u\n",kms_crtc,kms_plane);}
                             else if(r&&r!=-EBUSY&&++flip_fails<=5)fprintf(stderr,"%s FAILED r=%d errno=%d\n",nosetcrtc?"setplane":"pageflip",r,errno);}}
                 old=prev;prev=bo;}
             /* B6: split sec/nsec so any non-negative --fps_ms is valid; the old
                {0, fps_ms*1000000} form EINVAL'd at >=1000 and busy-looped. */
+            double tl0=mono();/* T1 */
             struct timespec ts={(time_t)(fps_ms/1000),(long)(fps_ms%1000)*1000000};nanosleep(&ts,NULL);
+            tslp=mono()-tl0;
             /* release the buffer two generations back: it stopped being
                scanned out when the last flip latched at vblank */
             if(old){gbm_surface_release_buffer(gs,old);old=0;}
         }
         /* B6: real frame period, measured end to end (render + swap + present +
            sleep). Reported on a wall-clock interval because scanout runs
-           1,000,000 frames and never reaches the summary line. */
+           1,000,000 frames and never reaches the summary line.
+           T1: samples pushed to rings; component avg/p95 + the present
+           verdict print every NRING frames; perf line gains avg/p95. */
         {
             double tn=mono();
-            if(f>0){double dt=tn-tPrev;if(dt<fMin)fMin=dt;if(dt>fMax)fMax=dt;}
-            tPrev=tn;
+            double dt=tn-tPrev;tPrev=tn;
+            if(f>0){
+                if(dt<fMin)fMin=dt;if(dt>fMax)fMax=dt;
+                frt[rn%NRING]=dt;fswap[rn%NRING]=tswap;fsetp[rn%NRING]=tsp;fslep[rn%NRING]=tslp;
+                fcpu[rn%NRING]=dt-tswap-tsp-tslp;rn++;
+            }
+            if(rn>0&&rn%NRING==0){
+                double cmn,cav,cp9,cmx,smn,sav,sp9,smx,pmn,pav,pp9,pmx,lmn,lav,lp9,lmx;
+                ring_stat(fcpu,rn,&cmn,&cav,&cp9,&cmx);
+                ring_stat(fswap,rn,&smn,&sav,&sp9,&smx);
+                ring_stat(fsetp,rn,&pmn,&pav,&pp9,&pmx);
+                ring_stat(fslep,rn,&lmn,&lav,&lp9,&lmx);
+                fprintf(stderr,"timing %df avg/p95 ms: cpu %.2f/%.2f swap %.2f/%.2f setplane %.2f/%.2f sleep %.2f/%.2f\n",
+                        NRING,cav*1000,cp9*1000,sav*1000,sp9*1000,pav*1000,pp9*1000,lav*1000,lp9*1000);
+                if(scanout&&!verdict_done){
+                    verdict_done=1;
+                    double sw[NRING],sp[NRING];
+                    memcpy(sw,fswap,sizeof(sw));memcpy(sp,fsetp,sizeof(sp));
+                    qsort(sw,NRING,sizeof(double),cmp_d);qsort(sp,NRING,sizeof(double),cmp_d);
+                    /* med >= 8 ms => the call waits on vblank (16.7 ms grid);
+                       non-blocking presents come back in well under 1 ms */
+                    fprintf(stderr,"present verdict: swap_blocks=%s setplane_blocks=%s (swap med %.1f ms, setplane med %.1f ms, vblank ~16.7 ms)\n",
+                            sw[NRING/2]*1000>=8.0?"yes":"no",sp[NRING/2]*1000>=8.0?"yes":"no",
+                            sw[NRING/2]*1000,sp[NRING/2]*1000);
+                }
+            }
             if(tn-tLast>=5.0){
                 tLast=tn;
-                if(fMin<1e8)
-                    fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall | frame min/max %.1f/%.1f ms\n",
-                            f+1,tn-t0,(f+1)/(tn-t0),fMin*1000.0,fMax*1000.0);
-                else
+                if(fMin<1e8){
+                    double mn,av,p9,mx;
+                    ring_stat(frt,rn,&mn,&av,&p9,&mx);
+                    fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall | frame min/avg/p95/max %.1f/%.1f/%.1f/%.1f ms\n",
+                            f+1,tn-t0,(f+1)/(tn-t0),fMin*1000.0,av*1000,p9*1000,fMax*1000.0);
+                }else
                     fprintf(stderr,"perf %d frames %.1fs = %.1f fps wall\n",
                             f+1,tn-t0,(f+1)/(tn-t0));
             }
