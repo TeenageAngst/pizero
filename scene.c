@@ -52,6 +52,17 @@
 typedef struct { float v[MAXV*6]; uint16_t idx[MAXI]; int nv; int ni; } Mesh;
 static Mesh m_pyr, m_orb, m_orbS, m_water, m_box, m_torus, m_col, m_stat, m_wire;
 
+/* A4: the builders above write into fixed MAXV/MAXI arrays and index with uint16_t,
+   and the Mesh objects are adjacent in BSS - so any segment bump overflows silently
+   into the next mesh instead of failing. Guard every emitted primitive and stop;
+   mesh_check() then reports the result at startup rather than at draw time.
+   VROOM allows 36 floats (6 verts x 6 floats), the most any one iteration writes. */
+#define VROOM(vi)  ((vi)+36<=(MAXV*6))
+#define IROOM(ii)  ((ii)+6<=(MAXI))
+/* Tripwire: set when any builder hits a capacity guard, so mesh_check() can fail
+   loudly at startup instead of drawing a silently truncated mesh. */
+static int mesh_trunc=0;
+
 /* ---- CPU-side bake of the environment (sky+clouds+sun+ground) ---- */
 static float cfr(float x){return x-floorf(x);}
 static float chash(float x,float y){return cfr(sinf(x*127.1f+y*311.7f)*43758.5453f);}
@@ -139,7 +150,8 @@ static unsigned char*bake_marble(void){
 /* ---- meshes ---- */
 static void mesh_pyramid(Mesh*m,float half,float h){int vi=0,ii=0;
     float b[4][3]={{-half,0,-half},{half,0,-half},{half,0,half},{-half,0,half}};float ap[3]={0,h,0};
-    for(int f=0;f<4;f++){float*a=b[f],*c=b[(f+1)%4];
+    for(int f=0;f<4;f++){if(!VROOM(vi)||!IROOM(ii)){mesh_trunc=1;break;}
+        float*a=b[f],*c=b[(f+1)%4];
         float e1[3]={c[0]-a[0],c[1]-a[1],c[2]-a[2]},e2[3]={ap[0]-a[0],ap[1]-a[1],ap[2]-a[2]};
         float nx=e1[2]*e2[1]-e1[1]*e2[2],ny=e1[0]*e2[2]-e1[2]*e2[0],nz=e1[1]*e2[0]-e1[0]*e2[1];
         float nl=sqrtf(nx*nx+ny*ny+nz*nz);nx/=nl;ny/=nl;nz/=nl;int base=vi/6;float*tri[3]={a,ap,c};
@@ -148,7 +160,7 @@ static void mesh_pyramid(Mesh*m,float half,float h){int vi=0,ii=0;
         m->idx[ii++]=base;m->idx[ii++]=base+1;m->idx[ii++]=base+2;}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_sphere(Mesh*m,int segs,int rings,float r){int vi=0,ii=0;
-    for(int i=0;i<rings;i++)for(int j=0;j<segs;j++){
+    for(int i=0;i<rings;i++)for(int j=0;j<segs;j++){if(!VROOM(vi)||!IROOM(ii)){mesh_trunc=1;break;}
         float t0=(float)i/rings*(float)M_PI,t1=(float)(i+1)/rings*(float)M_PI;
         float p0=(float)j/segs*2*(float)M_PI,p1=(float)(j+1)/segs*2*(float)M_PI;
         float v[4][3];
@@ -168,14 +180,16 @@ static void mesh_sphere(Mesh*m,int segs,int rings,float r){int vi=0,ii=0;
         m->idx[ii++]=base+3;m->idx[ii++]=base+4;m->idx[ii++]=base+5;}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_water(Mesh*m,int n,float size){int vi=0;float step=size/(float)n;unsigned seed=1;
-    for(int i=0;i<n;i++)for(int j=0;j<n;j++){float x0=-size/2+j*step,z0=-size/2+i*step,x1=x0+step,z1=z0+step;
+    for(int i=0;i<n;i++)for(int j=0;j<n;j++){if(!VROOM(vi)){mesh_trunc=1;break;}
+        float x0=-size/2+j*step,z0=-size/2+i*step,x1=x0+step,z1=z0+step;
         float tr[6][3]={{x0,0,z0},{x0,0,z1},{x1,0,z0},{x1,0,z0},{x0,0,z1},{x1,0,z1}};
         for(int k=0;k<6;k++){seed=seed*1103515245u+12345u;float s=(float)((seed>>16)&0x7fff)/32767.0f;
             m->v[vi++]=tr[k][0];m->v[vi++]=0;m->v[vi++]=tr[k][2];m->v[vi++]=s;m->v[vi++]=0;m->v[vi++]=0;}}
     m->nv=vi/6;m->ni=0;}
 static void mesh_box(Mesh*m,float s){static const float nr[6][3]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
     int vi=0,ii=0;
-    for(int f=0;f<6;f++){float nx=nr[f][0],ny=nr[f][1],nz=nr[f][2],ux,uy,uz,vx,vy,vz;
+    for(int f=0;f<6;f++){if(!VROOM(vi)||!IROOM(ii)){mesh_trunc=1;break;}
+        float nx=nr[f][0],ny=nr[f][1],nz=nr[f][2],ux,uy,uz,vx,vy,vz;
         if(fabsf(nx)>0.5){ux=0;uy=1;uz=0;vx=0;vy=0;vz=1;}
         else if(fabsf(ny)>0.5){ux=1;uy=0;uz=0;vx=0;vy=0;vz=1;}
         else{ux=1;uy=0;uz=0;vx=0;vy=1;vz=0;}
@@ -188,15 +202,20 @@ static void mesh_box(Mesh*m,float s){static const float nr[6][3]={{1,0,0},{-1,0,
         m->idx[ii++]=base;m->idx[ii++]=base+3;m->idx[ii++]=base+2;}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_torus(Mesh*m,int su,int sv,float R,float r){int vi=0,ii=0;
-    for(int i=0;i<=su;i++){float u=(float)i/su*2*(float)M_PI,cu=cosf(u),su_=sinf(u);
+    for(int i=0;i<=su;i++){if(!VROOM(vi)){mesh_trunc=1;break;}
+        float u=(float)i/su*2*(float)M_PI,cu=cosf(u),su_=sinf(u);
         for(int j=0;j<=sv;j++){float v=(float)j/sv*2*(float)M_PI,cv=cosf(v),sv_=sinf(v);
             m->v[vi++]=(R+r*cv)*cu;m->v[vi++]=(R+r*cv)*su_;m->v[vi++]=r*sv_;
             m->v[vi++]=cv*cu;m->v[vi++]=cv*su_;m->v[vi++]=sv_;}}
-    for(int i=0;i<su;i++)for(int j=0;j<sv;j++){int a=i*(sv+1)+j,b=a+sv+1;
+    for(int i=0;i<su;i++)for(int j=0;j<sv;j++){if(!IROOM(ii)){mesh_trunc=1;break;}
+        int a=i*(sv+1)+j,b=a+sv+1;
         m->idx[ii++]=a;m->idx[ii++]=b;m->idx[ii++]=a+1;m->idx[ii++]=b;m->idx[ii++]=b+1;m->idx[ii++]=a+1;}
-    m->nv=(su+1)*(sv+1);m->ni=ii;}
+    m->nv=vi/6;m->ni=ii;}/* was (su+1)*(sv+1): reported a full count even if the guard truncated */
 static void mesh_lathe(Mesh*m,const float*prof,int np,int segs){int vi=0,ii=0;
-    for(int i=0;i<np-1;i++)for(int j=0;j<segs;j++){
+    /* A1: np is a POINT count (each point is 2 floats), not a byte count. Callers
+       that passed sizeof()/2 read far past the profile into adjacent rodata. */
+    if(!m||!prof||np<2||segs<1){fprintf(stderr,"mesh_lathe: bad args m=%p prof=%p np=%d segs=%d\n",(void*)m,(const void*)prof,np,segs);mesh_trunc=1;return;}
+    for(int i=0;i<np-1;i++)for(int j=0;j<segs;j++){if(!VROOM(vi)||!IROOM(ii)){mesh_trunc=1;break;}
         float a0=prof[i*2],y0=prof[i*2+1],a1=prof[i*2+2],y1=prof[i*2+3];
         float p0=(float)j/segs*2*(float)M_PI,p1=(float)(j+1)/segs*2*(float)M_PI;
         float c0=cosf(p0),s0=sinf(p0),c1=cosf(p1),s1=sinf(p1);
@@ -213,7 +232,8 @@ static void mesh_lathe(Mesh*m,const float*prof,int np,int segs){int vi=0,ii=0;
         m->idx[ii++]=base+3;m->idx[ii++]=base+4;m->idx[ii++]=base+5;}
     m->nv=vi/6;m->ni=ii;}
 static void mesh_wire(Mesh*m,int su,int sv,float R,float r){int vi=0;
-    for(int i=0;i<su;i++){float u0=(float)i/su*2*(float)M_PI,u1=(float)(i+1)/su*2*(float)M_PI;
+    for(int i=0;i<su;i++){if(!VROOM(vi)){mesh_trunc=1;break;}
+        float u0=(float)i/su*2*(float)M_PI,u1=(float)(i+1)/su*2*(float)M_PI;
         for(int j=0;j<sv;j++){float v0=(float)j/sv*2*(float)M_PI,v1=(float)(j+1)/sv*2*(float)M_PI;
             float uv[4][2]={{u0,v0},{u0,v1},{u1,v0},{u1,v1}},pt[4][3];
             for(int k=0;k<4;k++){float cu=cosf(uv[k][0]),su_=sinf(uv[k][0]),cv=cosf(uv[k][1]),sv_=sinf(uv[k][1]);
@@ -223,6 +243,17 @@ static void mesh_wire(Mesh*m,int su,int sv,float R,float r){int vi=0;
                 m->v[vi++]=pt[seg[k][e]][0];m->v[vi++]=pt[seg[k][e]][1];m->v[vi++]=pt[seg[k][e]][2];
                 m->v[vi++]=0;m->v[vi++]=1;m->v[vi++]=0;}}}
     m->nv=vi/6;m->ni=0;}
+
+/* A4: report every mesh at startup and fail loudly if a builder hit its capacity
+   guard or produced nothing. Runs before any GL/DRM work, so a bad segment count
+   is a startup error with a named mesh, not corrupt geometry at draw time. */
+static int mesh_check(const char*tag,const Mesh*m){
+    int ok=m->nv>0&&m->nv<=MAXV&&m->ni>=0&&m->ni<=MAXI;
+    printf("mesh %-6s nv=%-6d ni=%-6d %s\n",tag,m->nv,m->ni,ok?"ok":"BAD");
+    if(!ok)fprintf(stderr,"mesh_check: %s out of range (nv=%d ni=%d, caps MAXV=%d MAXI=%d)\n",
+                   tag,m->nv,m->ni,MAXV,MAXI);
+    return ok;
+}
 
 static void m_persp(float*o,float fovy,float asp,float ne,float fa){float f=1.0f/tanf(fovy*0.5f);memset(o,0,64);
     o[0]=f/asp;o[5]=f;o[10]=(fa+ne)/(ne-fa);o[11]=-1;o[14]=(2*fa*ne)/(ne-fa);}
@@ -368,10 +399,27 @@ int main(int argc,char**argv){
     mesh_box(&m_box,0.5f);
     mesh_torus(&m_torus,28,14,0.5f,0.19f);
     static const float colP[]={0,0, .44,0, .44,.14, .34,.22, .30,.40, .29,1.2, .27,2.2, .26,2.55, .34,2.68, .44,2.78, .46,2.95, .46,3.05, 0,3.05};
-    mesh_lathe(&m_col,colP,sizeof(colP)/2,14);
+    mesh_lathe(&m_col,colP,sizeof(colP)/(2*sizeof(float)),14);/* pts, not bytes/2: colP is 26 floats = 13 (angle,height) pairs */
     static const float statP[]={0,0, .55,0, .55,.18, .38,.30, .30,.55, .33,1.1, .46,1.45, .50,1.65, .42,1.85, .26,1.98, .30,2.1, .33,2.25, .27,2.42, .14,2.52, 0,2.55};
-    mesh_lathe(&m_stat,statP,sizeof(statP)/2,16);
+    mesh_lathe(&m_stat,statP,sizeof(statP)/(2*sizeof(float)),16);/* statP is 30 floats = 15 points */
     mesh_wire(&m_wire,40,12,1.0f,0.35f);
+
+    /* A4: validate before touching DRM/EGL, so a capacity problem is a named
+       startup failure rather than garbage geometry on the TV. */
+    {
+        const struct{const char*t;const Mesh*m;}mesh_tab[]={
+            {"pyr",&m_pyr},{"orb",&m_orb},{"orbS",&m_orbS},{"water",&m_water},{"box",&m_box},
+            {"torus",&m_torus},{"col",&m_col},{"stat",&m_stat},{"wire",&m_wire}};
+        int mesh_bad=0;
+        for(unsigned i=0;i<sizeof(mesh_tab)/sizeof(mesh_tab[0]);i++)
+            if(!mesh_check(mesh_tab[i].t,mesh_tab[i].m))mesh_bad=1;
+        if(mesh_trunc){
+            fprintf(stderr,"mesh_check: a builder hit its MAXV/MAXI capacity guard - geometry is truncated.\n"
+                           "  Lower the segment counts, or raise MAXV/MAXI in scene.c.\n");
+            mesh_bad=1;
+        }
+        if(mesh_bad){fprintf(stderr,"mesh_check: refusing to start with bad meshes\n");return 1;}
+    }
 
     int fd=open("/dev/dri/card0",O_RDWR);if(fd<0){perror("card0");return 1;}
     drmSetClientCap(fd,DRM_CLIENT_CAP_UNIVERSAL_PLANES,1);/* enumerate primary+cursor planes, not just overlays - needed to find fbcon's plane */
@@ -442,7 +490,9 @@ int main(int argc,char**argv){
     unsigned char*envImg=bake_env(0);
     unsigned char*envImgS=bake_env(1);
     GLuint envTex,envTexS;
-    glGenTextures(2,&envTex);
+    /* was glGenTextures(2,&envTex) - wrote two GLuints starting at &envTex, which
+       is only correct if the two locals happen to be adjacent in that order. */
+    glGenTextures(1,&envTex);glGenTextures(1,&envTexS);
     for(int e=0;e<2;e++){
         glBindTexture(GL_TEXTURE_2D,e?envTexS:envTex);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
