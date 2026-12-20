@@ -92,7 +92,8 @@ details, the bottom **EXIT** item (or Esc) closes the panel, T toggles the
 tunnel persistently (`systemctl enable wg-quick@wg0` + `restart` to bring it
 UP; `systemctl disable --now wg-quick@wg0` to bring it DOWN), E opens the raw
 config editor. Hint line: `UP/DN SELECT  ENTER OPEN  T TOGGLE  E EDIT  ESC
-CLOSE`.
+CLOSE`. Esc in the panel asks `EXIT WIREGUARD?` first (`ENTER EXIT  ESC STAY`)
+so a stray Esc cannot close the app.
 
 **Full-screen app mode:** while the app is open (panel, peer detail, or
 editor) the 3D desktop scene is paused and the app is drawn over a dark navy

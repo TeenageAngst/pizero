@@ -819,6 +819,13 @@ int main(int argc,char**argv){
     float eye[3]={0,2.6,11},ctr[3]={0,1.8,0},up[3]={0,1,0};
     m_persp(proj,55.0f*(float)M_PI/180,(float)W/(float)H,0.1f,200.0f);
     m_lookat(view,eye,ctr,up);
+    /* app-mode camera: straight-on at the UI plane (panel centre 0,2.3 at
+       z=6) so app views are undistorted rectangles instead of the tilted
+       desktop perspective; framed so the 6.6x4.0 panel fills the height */
+    float app_proj[16],app_view[16];
+    {float ae[3]={0.0f,2.3f,9.85f},ac[3]={0.0f,2.3f,0.0f};
+     m_persp(app_proj,55.0f*(float)M_PI/180,(float)W/(float)H,0.1f,200.0f);
+     m_lookat(app_view,ae,ac,up);}
     float fwd[3]={ctr[0]-eye[0],ctr[1]-eye[1],ctr[2]-eye[2]};
     float fl=sqrtf(fwd[0]*fwd[0]+fwd[1]*fwd[1]+fwd[2]*fwd[2]);fwd[0]/=fl;fwd[1]/=fl;fwd[2]/=fl;
     float rgt[3]={fwd[1]*up[2]-fwd[2]*up[1],fwd[2]*up[0]-fwd[0]*up[2],fwd[0]*up[1]-fwd[1]*up[0]};
@@ -991,7 +998,7 @@ int main(int argc,char**argv){
             glDisable(GL_CULL_FACE);
             if(tg_ui){/* T2: --no-ui skips ui_draw */
             PT_B(5);
-            ui_draw(proj,view,t);
+            ui_draw(app_proj,app_view,t);
             PT_E(5);
             }
         } else if(pmode!=PM_TERM){

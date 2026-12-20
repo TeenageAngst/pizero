@@ -19,7 +19,7 @@ static int mm_sel=0, mt_sel=0, mvol=7;
 static char mtracks[24][48]; static int ntracks=0;
 
 static WgApp wg;
-static int wg_sel=0, wg_top=0, wg_on_exit=0;
+static int wg_sel=0, wg_top=0, wg_on_exit=0, wg_exit_ask=0;
 static KmState ui_km;
 
 static GLuint ui_prog=0, ui_tex_prog=0, ui_fill_prog=0, ui_font=0, ui_vbo=0, ui_tvbo=0, ui_cvbo=0;
@@ -34,8 +34,8 @@ static float ui_alpha=1.0f;
 #define UI_TVF (UI_MAX_GLYPHS*6*8)
 static float ui_tbuf[UI_TVF];
 static int ui_tn=0;
-/* EXIT cone: 20 side triangles, 6 floats per vertex (x,y,z,r,g,b) */
-#define UI_CONE_SEG 20
+/* EXIT cone: 48 side triangles, 6 floats per vertex (x,y,z,r,g,b) */
+#define UI_CONE_SEG 48
 static float ui_cone_v[UI_CONE_SEG*3*6];
 
 static void ui_quad(float x0,float y0,float x1,float y1,float z,
@@ -79,25 +79,41 @@ static void ui_text_flush(float*proj,float*view){
     ui_tn=0;
     glDisableVertexAttribArray(2);
 }
+/* rotate local (x,y,z): spin about y (ang), tilt about z (TAU), precess about
+   y (psi) - the tilt+precession is the cone's gentle axial wobble */
+static void ui_rot3(float x,float y,float z,
+                    float ca,float sa,float ct,float st,float cp,float sp,float*o){
+    float x1= ca*x+sa*z,      y1=y,           z1=-sa*x+ca*z;/* spin */
+    float x2= ct*x1-st*y1,    y2=st*x1+ct*y1, z2=z1;        /* tilt */
+    o[0]=cp*x2+sp*z2; o[1]=y2; o[2]=-sp*x2+cp*z2;           /* precess */
+}
 /* low-poly shaded cone for the EXIT button: 20 side triangles, one draw call */
 static void ui_cone(float cx,float by,float cz,float radius,float height,float ang,float r,float g,float b){
-    const float lx=-0.35f,ly=0.55f,lz=0.75f;/* fixed light direction (normalized below) */
+    const float lx=-0.60f,ly=0.50f,lz=0.35f;/* fixed side-top light: reads volume */
     const float ll=sqrtf(lx*lx+ly*ly+lz*lz);
     const float dx=lx/ll,dy=ly/ll,dz=lz/ll;
     const float step=6.2831853f/(float)UI_CONE_SEG;
+    const float TAU=0.22f;/* gentle axial tilt: the apex traces a small circle */
+    const float ct=cosf(TAU), st=sinf(TAU);
+    const float psi=0.35f*ang;/* the tilt direction precesses more slowly */
+    const float cp=cosf(psi), sp=sinf(psi);
+    const float ca=cosf(ang), sa=sinf(ang);
     for(int i=0;i<UI_CONE_SEG;i++){
-        float a0=ang+(float)i*step, a1=ang+(float)(i+1)*step;
-        float x0=cx+radius*cosf(a0), z0=cz+radius*sinf(a0);
-        float x1=cx+radius*cosf(a1), z1=cz+radius*sinf(a1);
-        float am=ang+((float)i+0.5f)*step;
-        float nx=height*cosf(am), ny=radius, nz=height*sinf(am);/* outward face normal */
-        float nl=sqrtf(nx*nx+ny*ny+nz*nz);
-        float d=(nx*dx+ny*dy+nz*dz)/nl; if(d<0.0f)d=0.0f;
+        float a0=(float)i*step, a1=(float)(i+1)*step;
+        float am=((float)i+0.5f)*step;
+        float nx=height*cosf(am), ny=radius, nz=height*sinf(am);/* outward face normal (local) */
+        float nr=sqrtf(nx*nx+ny*ny+nz*nz);
+        float rn[3];ui_rot3(nx/nr,ny/nr,nz/nr,ca,sa,ct,st,cp,sp,rn);
+        float d=rn[0]*dx+rn[1]*dy+rn[2]*dz; if(d<0.0f)d=0.0f;
         float lit=0.32f+0.68f*d;
-        float v[3][6]={{x0,by,z0,r*lit,g*lit,b*lit},
-                       {x1,by,z1,r*lit,g*lit,b*lit},
-                       {cx,by+height,cz,r*lit,g*lit,b*lit}};
-        for(int k=0;k<3;k++)for(int m=0;m<6;m++)ui_cone_v[i*18+k*6+m]=v[k][m];
+        float bv[3][3]={{radius*cosf(a0),0.0f,radius*sinf(a0)},/* base, base, apex */
+                        {radius*cosf(a1),0.0f,radius*sinf(a1)},
+                        {0.0f,height,0.0f}};
+        for(int k=0;k<3;k++){
+            float w[3];ui_rot3(bv[k][0],bv[k][1],bv[k][2],ca,sa,ct,st,cp,sp,w);
+            ui_cone_v[i*18+k*6+0]=cx+w[0];ui_cone_v[i*18+k*6+1]=by+w[1];ui_cone_v[i*18+k*6+2]=cz+w[2];
+            ui_cone_v[i*18+k*6+3]=r*lit;  ui_cone_v[i*18+k*6+4]=g*lit;  ui_cone_v[i*18+k*6+5]=b*lit;
+        }
     }
     glUseProgram(ui_fill_prog);
     glActiveTexture(GL_TEXTURE0);
@@ -285,7 +301,7 @@ static void ui_key(int code,int value,int*sel){
         else if(code==KEY_RIGHT)*sel=(*sel+1)%3;
         else if(code==KEY_ENTER||code==KEY_SPACE){
             if(*sel==0)ui_state=1;
-            else if(*sel==1){wg_sel=0;wg_top=0;wg_on_exit=0;wg_open(&wg);ui_state=2;}
+            else if(*sel==1){wg_sel=0;wg_top=0;wg_on_exit=0;wg_exit_ask=0;wg_open(&wg);ui_state=2;}
         }
         return;
     }
@@ -299,6 +315,12 @@ static void ui_key(int code,int value,int*sel){
     }
     if(ui_state==2){
         int n=wg.model.npeers;
+        if(wg_exit_ask){/* Esc exit confirmation: Enter exits, Esc cancels,
+                           any other key cancels without acting */
+            if(value!=1)return;
+            if(code==KEY_ENTER){wg_exit_ask=0;ui_state=0;return;}
+            wg_exit_ask=0;return;
+        }
         if((code==KEY_UP||code==KEY_DOWN)&&(value==1||value==2)){
             if(n<=0)return; /* EXIT only: already selected */
             if(wg_on_exit){
@@ -317,8 +339,8 @@ static void ui_key(int code,int value,int*sel){
             return;
         }
         if(value!=1)return;
-        if(code==KEY_ESC){ui_state=0;return;}
-        if(code==KEY_ENTER){if(wg_on_exit||n==0)ui_state=0;else ui_state=3;return;}
+        if(code==KEY_ESC){wg_exit_ask=1;return;}
+        if(code==KEY_ENTER){if(wg_on_exit||n==0){wg_exit_ask=0;ui_state=0;}else ui_state=3;return;}
         if(code==KEY_T){wg_toggle(&wg);return;}
         if(code==KEY_E){
             if(wg_editor_open(&wg)){ui_state=4;km_init(&ui_km);}
@@ -406,21 +428,35 @@ static void ui_draw(float*proj,float*view,float t){
                 ry-=0.26f;
             }
         }
-        /* EXIT button: marker + label + spinning mint cone, bottom band */
+        /* EXIT button: marker + spinning mint cone with the label written over
+           it (z bumped in front of the cone), bottom band */
         ui_text(exit_sel?"> ":"  ",tx,1.20f,sc,
-                exit_sel?1.0f:0.78f,exit_sel?0.85f:0.82f,exit_sel?0.55f:0.90f);
-        ui_text("EXIT",tx+0.72f,1.20f,sc,
                 exit_sel?1.0f:0.78f,exit_sel?0.85f:0.82f,exit_sel?0.55f:0.90f);
         glUseProgram(ui_fill_prog);
         glUniformMatrix4fv(ui_fP,1,GL_FALSE,proj);
         glUniformMatrix4fv(ui_fV,1,GL_FALSE,view);
-        ui_cone(tx+0.42f,1.03f,ui_z+0.18f,0.13f,0.36f,0.6f*t,0.45f,1.0f,0.72f);
+        ui_cone(tx+0.42f,1.03f,ui_z+0.25f,0.13f,0.36f,0.6f*t,0.45f,1.0f,0.72f);
+        {float lz=ui_z;ui_z+=0.42f;/* label in front of the cone's full swing */
+         /* parallax: the label sits 0.17 nearer the camera than the cone, so
+            scale its x/y toward the view axis to stay centered over the cone */
+         float exx=-view[12],eyy=-view[13],eyz=-view[14];
+         float f=(eyz-ui_z)/(eyz-(ui_z-0.17f));
+         float lcx=exx+((tx+0.42f)-exx)*f;
+         float lcy=eyy+((1.03f+0.36f*0.42f)-eyy)*f;/* cone visual centre */
+         ui_text("EXIT",lcx-ui_w("EXIT",sc)*0.5f,lcy+FONT_CH*sc*0.5f,sc,0.93f,0.97f,1.0f);
+         ui_z=lz;}
+        if(wg_exit_ask){
+            /* Esc exit confirmation dialog (status band) */
+            ui_text("EXIT WIREGUARD?",tx,0.90f,sc*0.9f,1.0f,0.85f,0.55f);
+            ui_text("ENTER EXIT   ESC STAY",tx,0.62f,sc*0.9f,1.0f,0.85f,0.55f);
+        }else{
         if(wg.status[0]){
             snprintf(line,sizeof line,"%.78s",wg.status);
             ui_text(line,tx,0.90f,sc*0.9f,
                     wg.status_err?1.0f:1.0f,wg.status_err?0.45f:0.85f,wg.status_err?0.4f:0.55f);
         }
         ui_text("UP/DN SELECT  ENTER OPEN  T TOGGLE  E EDIT  ESC CLOSE",tx,0.62f,sc*0.9f,0.6f,0.65f,0.75f);
+        }
         ui_text_flush(proj,view);
         return;
     }
