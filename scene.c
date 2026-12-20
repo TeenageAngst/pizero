@@ -7,7 +7,11 @@
  * (that was the old blob source); grade is applied per-fragment.
  * Live: KMS page-flip scanout (--scanout) + /dev/input keyboard selectors.
  *
- * Build (desktop 720p): gcc -I/usr/include/libdrm -DW=1280 -DH=720 scene.c -o scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm
+ * Build (desktop 1080p): gcc -I/usr/include/libdrm -DW=1920 -DH=1080 scene.c -o scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm
+ * Run: --scanout --nosetcrtc borrows fbcon's active CRTC/plane and presents via
+ * SetPlane (plane-only atomic: no modeset, format change RG16->XR24 allowed).
+ * Plain --scanout does drmModeSetCrtc, which on kernel 6.18+rpt parks the HDMI
+ * pixel clock (tmds_char_rate collapses) - do not use while fbcon owns the CRTC.
  * Build (quick offscreen test): same without -D flags (640x360 defaults)
  * Run:   ./scene [--frames N] [--select N] [--scanout]
  */
@@ -370,6 +374,7 @@ int main(int argc,char**argv){
     mesh_wire(&m_wire,40,12,1.0f,0.35f);
 
     int fd=open("/dev/dri/card0",O_RDWR);if(fd<0){perror("card0");return 1;}
+    drmSetClientCap(fd,DRM_CLIENT_CAP_UNIVERSAL_PLANES,1);/* enumerate primary+cursor planes, not just overlays - needed to find fbcon's plane */
     fprintf(stderr,"S1 card\n");
     struct gbm_device*gbm=gbm_create_device(fd);
     fprintf(stderr,"S2 gbm\n");
@@ -393,7 +398,7 @@ int main(int argc,char**argv){
     fprintf(stderr,"S9 current\n");
     printf("GL_RENDERER = %s\n",glGetString(GL_RENDERER));
 
-    uint32_t kms_crtc=0,kms_conn=0;drmModeModeInfo kms_mode={0};int kms_set=0,kms_fails=0,flip_fails=0;
+    uint32_t kms_crtc=0,kms_conn=0,kms_plane=0;drmModeModeInfo kms_mode={0};int kms_set=0,kms_fails=0,flip_fails=0,sp_ok=0;
     if(scanout){
         drmModeRes*res=drmModeGetResources(fd);
         if(res){for(int c=0;c<res->count_connectors&&!kms_conn;c++){
@@ -417,6 +422,16 @@ int main(int argc,char**argv){
         if(!kms_conn||!kms_crtc||!kms_mode.hdisplay){
             fprintf(stderr,"scanout: no usable display - exiting so systemd retries (hotplug-safe)\n");
             exit(1);}
+        if(nosetcrtc&&kms_crtc){/* fliponly: find the plane bound to the borrowed crtc -
+            legacy PageFlip refuses format changes (fbcon runs RG16, we render XR24),
+            but a plane-only atomic update (SetPlane) allows it and never modesets */
+            drmModePlaneRes*pr=drmModeGetPlaneResources(fd);
+            if(pr){for(unsigned pi=0;pr&&pi<pr->count_planes&&!kms_plane;pi++){
+                drmModePlane*pl=drmModeGetPlane(fd,pr->planes[pi]);
+                if(pl){if(pl->crtc_id==kms_crtc)kms_plane=pr->planes[pi];drmModeFreePlane(pl);}}
+            drmModeFreePlaneResources(pr);}
+            if(!kms_plane){fprintf(stderr,"fliponly: no plane bound to crtc=%u - exiting for systemd retry\n",kms_crtc);exit(1);}
+            fprintf(stderr,"fliponly: primary plane=%u on crtc=%u\n",kms_plane,kms_crtc);}
     }
 
     GLuint skyP=linkP(SKY_VS,SKY_FS),sceneP=linkP(SCENE_VS,SCENE_FS),waterP=linkP(WATER_VS,WATER_FS),lblP=linkP(LBL_VS,LBL_FS);
@@ -626,8 +641,9 @@ int main(int argc,char**argv){
                         else if(++kms_fails<=5||kms_fails%100==0)
                             fprintf(stderr,"setcrtc FAILED r=%d errno=%d conn=%u crtc=%u %ux%u\n",r,errno,kms_conn,kms_crtc,kms_mode.hdisplay,kms_mode.vdisplay);
                         if(kms_fails>=20){fprintf(stderr,"setcrtc failing persistently - exiting for systemd retry\n");exit(1);}}}
-                      else if(!noflip){int r=drmModePageFlip(fd,kms_crtc,fb,0,NULL);
-                            if(r&&r!=-EBUSY&&++flip_fails<=5)fprintf(stderr,"pageflip FAILED r=%d errno=%d\n",r,errno);}}
+                      else if(!noflip){int r=nosetcrtc?drmModeSetPlane(fd,kms_plane,kms_crtc,fb,0,0,0,W,H,0,0,(uint32_t)W<<16,(uint32_t)H<<16):drmModePageFlip(fd,kms_crtc,fb,0,NULL);
+                            if(r==0&&nosetcrtc&&!sp_ok){sp_ok=1;fprintf(stderr,"setplane ok - presenting into borrowed crtc=%u plane=%u\n",kms_crtc,kms_plane);}
+                            else if(r&&r!=-EBUSY&&++flip_fails<=5)fprintf(stderr,"%s FAILED r=%d errno=%d\n",nosetcrtc?"setplane":"pageflip",r,errno);}}
                 old=prev;prev=bo;}
             struct timespec ts={0,(long)fps_ms*1000000};nanosleep(&ts,NULL);
             /* release the buffer two generations back: it stopped being

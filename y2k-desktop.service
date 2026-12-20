@@ -8,7 +8,11 @@ ExecStartPre=/bin/sh -c "grep -q connected /sys/class/drm/card0-HDMI-A-1/status"
 # a dying instance can linger in an uninterruptible DRM ioctl holding the
 # master; wait for it to fully exit before starting (avoids KMS deadlock)
 ExecStartPre=/bin/sh -c "for i in $(seq 1 15); do pgrep -x scene720 >/dev/null 2>&1 || break; sleep 1; done"
-ExecStart=/usr/local/bin/scene720 --scanout --select 1
+# --nosetcrtc: borrow fbcon's active CRTC/plane and present via SetPlane.
+# Never drmModeSetCrtc over a live fbcon on 6.18+rpt: it parks the HDMI pixel
+# clock (TMDS dies, screen goes NO INPUT). --fps_ms 33 caps load so the
+# wifi-watchdog doesn't read render starvation as a network death.
+ExecStart=/usr/local/bin/scene720 --scanout --nosetcrtc --select 1 --fps_ms 33
 Restart=on-failure
 RestartSec=5
 
