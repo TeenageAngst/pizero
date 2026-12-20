@@ -1,0 +1,76 @@
+# Pi Zero W — Y2K Desktop
+
+A Bryce/Y2K-styled 3D desktop scene for a Raspberry Pi Zero W, presented as a
+**KMS scanout** directly to HDMI (no X11, no compositor): GLES2 via
+GBM/EGL on the VideoCore IV, rendered into buffers that are page-flipped
+straight onto the display's primary plane.
+
+**Status: working** (first desktop this Pi has ever shown — Dec 2026).
+See `STATUS.md` for the full current state, hard-won mechanics, and open
+questions. This README is the map.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `scene.c` | The desktop. All-in-one renderer + KMS scanout presenter. |
+| `ui.h` | Label/UI helpers shared by the scene. |
+| `font_data.h`, `labels_data.h` | Generated font/label texture data (build inputs). |
+| `genfont.py`, `genlabels.py` | Regenerate the above (PIL + Windows fonts). |
+| `font_atlas.png` | Output/reference for the font atlas. |
+| `y2k-desktop.service` | systemd unit: autostart the desktop at boot. |
+| `wifi-watchdog.sh/.service` | Reboots the Pi if wlan0 is dark 3x20s (self-heal). |
+| `install-heal.sh` | One-shot Pi setup: binary, watchdog, service, kernel.panic=10. |
+| `fix.sh` | Persistent WiFi power-save disable + boot trim. |
+| `check_pi.sh` | Post-mortem: why did the Pi die? |
+| `bootwatch.sh/.service` | Boot-time process-tree snapshot (tmpfs log). |
+| `find_pi.ps1`, `wait_pi.ps1`, `grab.ps1` | PC-side helpers: find/wait for the Pi, dump state. |
+| `field-test.sh` | Staged on-Pi test script (stop service, run, dump DRM state). |
+| `egltest.c` | Headless EGL/GLES2 de-risk probe (GPU diagnostics). |
+| `tracks/*.wav` | Audio assets. |
+
+## Build (on the Pi)
+
+```sh
+cd ~/src
+gcc -I/usr/include/libdrm -DW=1920 -DH=1080 scene.c \
+    -o /usr/local/bin/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm
+```
+
+`-DW`/`-DH` default to 640x360 — **always pass them** (a mismatched build
+fails SetCrtc with ENOSPC or presents wrong-sized planes).
+
+## Run / manage
+
+```sh
+sudo systemctl start y2k-desktop     # or: stop / restart / status
+journalctl -u y2k-desktop -b         # honest logging: setcrtc/setplane verdicts
+```
+
+The service runs `--scanout --nosetcrtc`: it **borrows fbcon's active CRTC
+and presents via `drmModeSetPlane`** (plane-only atomic). Do NOT use plain
+`--scanout` (drmModeSetCrtc) while fbcon owns the display — on kernel
+6.18+rpt that modeset parks the HDMI pixel clock and the TV goes NO INPUT.
+Full root-cause writeup in `STATUS.md`.
+
+## Health checks
+
+```sh
+# pixel clock alive?  (148500000 = good, 2000 = dead)
+sudo cat /sys/kernel/debug/dri/0/state | grep tmds_char_rate
+# who owns the primary plane? (should be scene720, format XR24)
+sudo cat /sys/kernel/debug/dri/0/state | sed -n '/plane\[86\]/,/crtc-pos/p'
+```
+
+## Recovery if the display dies
+
+```sh
+sudo systemctl stop y2k-desktop   # login console comes back (TMDS-proven good)
+```
+
+## Repo history note
+
+Debug artifacts (~50 A/B render PNGs, stale state dumps, superseded
+prototypes `desktop.c`/`raytest.c`) were purged 2026-12-19. Everything
+removed remains in git history — restore any file with:
+`git checkout a89cb03 -- <path>`.
