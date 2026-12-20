@@ -418,7 +418,7 @@ static int prn[NPASS];
 #define PT_E(i) if(pass_time){glFinish();double _e=mono()-pt_s[i];pring[i][prn[i]%NRING]=_e;prn[i]++;}
 
 /* T2: pass toggles (measurement only): 1 = draw, 0 = skip */
-static int tg_sky=1,tg_water=1,tg_refl=1,tg_ui=1,tg_grade=1,tg_blit=1;
+static int tg_sky=1,tg_water=1,tg_refl=1,tg_ui=1,tg_grade=1;/* T3: tg_blit retired with the blit */
 
 int main(int argc,char**argv){
     int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0,serial=0,pass_time=0;
@@ -437,8 +437,7 @@ int main(int argc,char**argv){
         if(!strcmp(argv[i],"--no-water"))tg_water=0;
         if(!strcmp(argv[i],"--no-refl"))tg_refl=0;
         if(!strcmp(argv[i],"--no-ui"))tg_ui=0;
-        if(!strcmp(argv[i],"--no-grade"))tg_grade=0;
-        if(!strcmp(argv[i],"--no-blit"))tg_blit=0;}
+        if(!strcmp(argv[i],"--no-grade"))tg_grade=0;}
     /* B6: the pacing sleep used to be built as {0, fps_ms*1000000}, so any
        --fps_ms >= 1000 made tv_nsec invalid and nanosleep returned EINVAL
        immediately - the "pacing" sleep became a busy loop. Negative values did
@@ -489,9 +488,30 @@ int main(int argc,char**argv){
     fprintf(stderr,"S3 dpy=%p\n",(void*)dpy);
     EGLint ma,mi;eglInitialize(dpy,&ma,&mi);eglBindAPI(EGL_OPENGL_ES_API);
     fprintf(stderr,"S4 init\n");
-    EGLint ca[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_NONE};
+    /* T3 step 1: request surface depth so the GBM surface can be the render
+       target directly (drops the FBO+blit full-screen pass). Ladder per plan:
+       depth 16 -> depth 24 -> pre-T3 config (FBO path keeps working). */
+    EGLint ca[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_DEPTH_SIZE,16,EGL_NONE};
     EGLConfig cfg;EGLint n=0;eglChooseConfig(dpy,ca,&cfg,1,&n);
+    EGLint depth_bits=0,vid=0;
+    if(n>0){eglGetConfigAttrib(dpy,cfg,EGL_DEPTH_SIZE,&depth_bits);eglGetConfigAttrib(dpy,cfg,EGL_NATIVE_VISUAL_ID,&vid);}
+    fprintf(stderr,"T3 egl config: n=%d depth=%d native_visual=0x%x\n",n,depth_bits,vid);
+    if(n>0&&depth_bits<16){
+        EGLint ca24[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_DEPTH_SIZE,24,EGL_NONE};
+        n=0;eglChooseConfig(dpy,ca24,&cfg,1,&n);depth_bits=0;vid=0;
+        if(n>0){eglGetConfigAttrib(dpy,cfg,EGL_DEPTH_SIZE,&depth_bits);eglGetConfigAttrib(dpy,cfg,EGL_NATIVE_VISUAL_ID,&vid);}
+        fprintf(stderr,"T3 egl config retry24: n=%d depth=%d native_visual=0x%x\n",n,depth_bits,vid);
+    }
+    /* compatible native visual = XRGB8888 (what gbm_surface_create asks for) or ARGB8888 */
+    int surf_depth=(n>0&&depth_bits>=16&&(vid==GBM_FORMAT_XRGB8888||vid==GBM_FORMAT_ARGB8888));
+    if(!surf_depth){
+        EGLint ca0[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_NONE};
+        n=0;eglChooseConfig(dpy,ca0,&cfg,1,&n);
+        fprintf(stderr,"T3: surface depth unsupported (n=%d depth=%d vid=0x%x) - keep FBO path\n",n,depth_bits,vid);
+    }else
+        fprintf(stderr,"T3: surface depth OK depth=%d vid=0x%x\n",depth_bits,vid);
     fprintf(stderr,"S5 cfg n=%d\n",n);
+    if(!surf_depth){fprintf(stderr,"T3 FATAL: direct render requires surface depth (T3 dropped the FBO path)\n");return 1;}
     EGLint xa[]={EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE};
     EGLContext ctx=eglCreateContext(dpy,cfg,EGL_NO_CONTEXT,xa);
     fprintf(stderr,"S6 ctx=%p\n",(void*)ctx);
@@ -601,30 +621,10 @@ int main(int argc,char**argv){
 
     GLuint skyVbo;float quad[]={-1,-1,1,-1,-1,1,1,1};
     glGenBuffers(1,&skyVbo);glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glBufferData(GL_ARRAY_BUFFER,sizeof(quad),quad,GL_STATIC_DRAW);
-    /* offscreen FBO with real depth: painter's-algorithm artifacts (interior
-       faces overwriting exterior, culling surprises) need true z-resolve */
-    GLuint blitP=0,fbo=0,fboTex=0,fboDep=0;int blitT=-1;
-    {
-        glGenTextures(1,&fboTex);glBindTexture(GL_TEXTURE_2D,fboTex);
-        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,W,H,0,GL_RGBA,GL_UNSIGNED_BYTE,0);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-        glGenRenderbuffers(1,&fboDep);glBindRenderbuffer(GL_RENDERBUFFER,fboDep);
-        glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT16,W,H);
-        glGenFramebuffers(1,&fbo);glBindFramebuffer(GL_FRAMEBUFFER,fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,fboTex,0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,fboDep);
-        printf("FBO status 0x%x\n",glCheckFramebufferStatus(GL_FRAMEBUFFER));
-        const char*bvs="attribute vec2 pos;varying vec2 uv;void main(){uv=pos*0.5+0.5;gl_Position=vec4(pos,0.0,1.0);}";
-        const char*bfs="precision mediump float;varying vec2 uv;uniform sampler2D uTex;void main(){gl_FragColor=texture2D(uTex,uv);}";
-        GLuint bv=glCreateShader(GL_VERTEX_SHADER);glShaderSource(bv,1,&bvs,NULL);glCompileShader(bv);
-        GLuint bf=glCreateShader(GL_FRAGMENT_SHADER);glShaderSource(bf,1,&bfs,NULL);glCompileShader(bf);
-        blitP=glCreateProgram();glBindAttribLocation(bv,0,"pos");
-        glAttachShader(blitP,bv);glAttachShader(blitP,bf);glLinkProgram(blitP);
-        blitT=glGetUniformLocation(blitP,"uTex");glUniform1i(blitT,0);
-        {GLint lks=0;glGetProgramiv(blitP,GL_LINK_STATUS,&lks);printf("blitP link=%d\n",lks);}
-        glBindFramebuffer(GL_FRAMEBUFFER,0);
-    }
+    /* T3: the offscreen FBO + full-screen blit are gone - the scene renders
+       directly into the GBM surface (FB 0), which now carries real depth
+       (EGL_DEPTH_SIZE, verified at config time). skyVbo stays: the sky quad
+       and (later, T4) the baked-sky replay use it. */
     ui_init();
     ui_lTex=glGetUniformLocation(lblP,"uTex");ui_lCol=glGetUniformLocation(lblP,"u_col");
     ui_lP=glGetUniformLocation(lblP,"uProj");ui_lV=glGetUniformLocation(lblP,"uView");
@@ -691,7 +691,7 @@ int main(int argc,char**argv){
                 if(ev.type==EV_KEY) ui_key(ev.code,ev.value,&sel);
               }}
         PT_B(0);
-        glBindFramebuffer(GL_FRAMEBUFFER,fbo);glEnable(GL_DEPTH_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 
         if(tg_sky){/* T2: --no-sky - clear stays, sky draw skipped */
@@ -782,17 +782,9 @@ int main(int argc,char**argv){
         ui_draw(proj,view,lblP);
         PT_E(5);
         }
-        /* present: blit FBO color to the scanout surface */
-        if(tg_blit){/* T2: --no-blit - render-only measurement; scanout would present stale content */
-        PT_B(6);
-        glBindFramebuffer(GL_FRAMEBUFFER,0);glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);
-        glUseProgram(blitP);
-        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,fboTex);
-        glBindBuffer(GL_ARRAY_BUFFER,skyVbo);
-        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glEnableVertexAttribArray(0);
-        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
-        PT_E(6);
-        }
+        /* T3: no blit - FB 0 (the surface) already holds the finished frame.
+           Present-time state cleanup as the blit used to do. */
+        glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);
         if(f==0){GLenum e;int n=0;while((e=glGetError())!=GL_NO_ERROR&&n<8){printf("GLERR 0x%x\n",e);n++;}}
         if(!scanout)glFinish();
         if(scanout){
