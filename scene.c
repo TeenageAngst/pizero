@@ -924,10 +924,22 @@ int main(int argc,char**argv){
         }
         PT_B(0);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glEnable(GL_DEPTH_TEST);/* T3: direct to surface */
-        glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        /* full-screen app mode: WireGuard states 2-4 skip the 3D scene and draw
+           the panel over a dark navy clear (like TERMINAL, but without the zoom) */
+        int app=(pmode==PM_DESK&&ui_state>=2&&ui_state<=4);
+        if(app)glClearColor(0.02f,0.02f,0.05f,1.0f);
+        else glClearColor(0,0,0,1);
+        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         PT_E(0);/* T5: sky replay moved to after the opaque pass (PT_B(6) below) */
 
-        if(pmode!=PM_TERM){
+        if(app){
+            glDisable(GL_CULL_FACE);
+            if(tg_ui){/* T2: --no-ui skips ui_draw */
+            PT_B(5);
+            ui_draw(proj,view);
+            PT_E(5);
+            }
+        } else if(pmode!=PM_TERM){
         glEnable(GL_CULL_FACE);glCullFace(GL_BACK);/* T7: opaque culling; refl flips to FRONT */
         PT_B(1);
         if(tg_water){

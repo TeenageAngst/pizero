@@ -275,12 +275,15 @@ static void ui_draw(float*proj,float*view){
     float vb[UI_VF];int vi=0;
     const float z=6.0f, px=-3.3f, py=0.3f, pw=6.6f, ph=4.0f;
     ui_z=z+0.05f;
-    /* dim backdrop (blended) */
+    /* dim backdrop (blended): MUSIC only - WireGuard app states 2-4 run over
+       scene.c's dark navy clear with no dim quad */
+    if(ui_state==1){
     glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     ui_alpha=0.72f;
     ui_quad(-6,-1,6,7,z-0.3f,0.02f,0.02f,0.05f,vb,&vi);
     ui_flush(proj,view,&vi,0.02f,0.02f,0.05f,ui_prog,vb);
     glDisable(GL_BLEND);ui_alpha=1.0f;
+    }
     ui_panel(px,py,px+pw,py+ph,z,0.75f,0.78f,0.85f,proj,view,vb,&vi);
     float sc=0.010f, tx=px+0.25f, ty=py+ph-0.25f;
     char line[160];
