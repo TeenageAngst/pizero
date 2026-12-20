@@ -380,8 +380,8 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | Step | FPS (720p→1080p) | Delta | Visual OK? | Kept? |
 |---|---|---|---|---|
 | Baseline (`61843d5`, as deployed) | 19.0 (recorded) | — | yes | — |
-| Baseline re-measured (with `-O2 -ffast-math`) | | — | | — |
-| 0 — wall-clock animation time | | | | |
+| Baseline re-measured (with `-O2 -ffast-math`) | 19.6 (min/avg/p95/max 47.0/51.0/56.5/106.6 ms, mean of 3x90s) | 0 vs `-O0` (19.6; 48.5/50.3/50.0/89.8) — GPU-bound; `-O2` adopted for startup + headroom | yes | baseline |
+| 0 — wall-clock animation time | 19.6 (unchanged, as expected) | 0 | yes (motion now real-time at 19 fps) | kept (prerequisite, T1) |
 | 1 — direct rendering, drop FBO + blit | | | | |
 | 2 — bake static sky | | | | |
 | 3 — sky last at far depth (LEQUAL) | | | | |
@@ -392,3 +392,5 @@ lines (see protocol), 720p render scaled to 1080p, `--fps_ms 0`, same build flag
 | 6c — integer pow → multiplies | | | | |
 | 7 — build flags / housekeeping | | | | |
 | **Final** | | | | |
+
+> **T1 present-blocking verdict** (2026-12-20, 4x90s scanout runs, unanimous): `swap_blocks=no` (med 0.4 ms), `setplane_blocks=yes` (med 39-40 ms ≈ 2.4 vblanks). Frame floor 47-50 ms = 3 vblanks at 60 Hz. Component split at baseline: cpu ~10.3 ms, swap ~0.4 ms, setplane ~40 ms, sleep ~0.1-0.3 ms. Implication for pacing: the loop is already vblank-paced by the blocking SetPlane — T9 uses Branch A (shallowest non-tearing queue + render time under the vblank steps are the levers; there is no sleep to poll() during).
