@@ -284,6 +284,7 @@ static void m_mirror(float*o){o[1]=-o[1];o[5]=-o[5];o[9]=-o[9];o[13]=-o[13];}
     "vec3 envS(vec3 r){vec2 uv=vec2(atan(r.z,r.x)/6.2831853+0.5,asin(clamp(r.y,-1.0,1.0))/3.1415926+0.5);\n" \
     " return texture2D(uEnv,uv).rgb;}\n"
 #define GRADE \
+    "uniform float u_grade;\n" \
     "vec3 grade(vec3 c){float l=dot(c,vec3(0.299,0.587,0.114));c=mix(vec3(l),c,1.45);" \
     " c=clamp((c-0.5)*1.25+0.5,0.0,1.0);" \
     " float fx=mod(gl_FragCoord.x,2.0),fy=mod(gl_FragCoord.y,2.0);" \
@@ -298,7 +299,7 @@ static const char*SKY_FS=
     "void main(){vec3 rd=normalize(u_fwd+u_right*vUv.x+u_up*vUv.y);vec3 col=envS(rd);"
     " if(rd.y<0.0){vec3 sea=mix(vec3(0.50,0.55,0.62),vec3(0.05,0.20,0.30),clamp(-rd.y*3.0,0.0,1.0));"
     "  col=mix(col,sea,clamp(-rd.y*25.0,0.0,1.0));}"
-    " gl_FragColor=vec4(grade(col),1.0);}";
+    " gl_FragColor=vec4(u_grade>0.5?grade(col):col,1.0);}";
 
 static const char*SCENE_VS=
     "attribute vec3 aPos;attribute vec3 aNormal;uniform mat4 uProj,uView,uModel;uniform float u_refl,u_time,u_mat,u_sel,u_obj;uniform vec3 u_cam;"
@@ -329,7 +330,7 @@ static const char*SCENE_FS=
     "  vec3 R=reflect(-V,N);float fr=pow(1.0-max(dot(N,V),0.0),2.0);"
     "  col=vec3(0.90,0.92,0.97)*0.85+envS(R)*0.25+vec3(1.0)*pow(fr,3.0)*0.30;}"
     " if(u_refl>0.5){float f=clamp(1.0+vWorld.y*0.20,0.0,1.0);col=mix(vec3(0.22,0.42,0.60),col*0.50,0.55*f);}"
-    " gl_FragColor=vec4(grade(col),1.0);}";
+    " gl_FragColor=vec4(u_grade>0.5?grade(col):col,1.0);}";
 
 static const char*WATER_VS=
     "attribute vec3 aPos;attribute vec3 aNormal;uniform mat4 uProj,uView;uniform float u_time;"
@@ -347,7 +348,7 @@ static const char*WATER_FS=
     " vec3 sd=normalize(vec3(0.45,0.30,-0.80));vec3 Rs=normalize(vec3(R.x,R.y*0.22,R.z));"
     " float st=pow(max(dot(Rs,sd),0.0),80.0)*0.9;"
     " vec3 col=mix(vec3(0.02,0.12,0.24),sky*0.65,0.20+0.40*fr);col+=vec3(1.0,0.85,0.6)*st;"
-    " gl_FragColor=vec4(grade(col),1.0);}";
+    " gl_FragColor=vec4(u_grade>0.5?grade(col):col,1.0);}";
 
 static const char*LBL_VS="attribute vec3 aPos;attribute vec2 aUV;uniform mat4 uProj,uView;varying vec2 vUv;void main(){vUv=aUV;gl_Position=uProj*uView*vec4(aPos,1.0);}";
 static const char*LBL_FS="precision lowp float;uniform sampler2D uTex;uniform vec3 u_col;varying vec2 vUv;void main(){vec4 c=texture2D(uTex,vUv);if(c.a<0.5)discard;gl_FragColor=vec4(u_col,1.0);}";
@@ -416,6 +417,9 @@ static int prn[NPASS];
 #define PT_B(i) if(pass_time){glFinish();pt_s[i]=mono();}
 #define PT_E(i) if(pass_time){glFinish();double _e=mono()-pt_s[i];pring[i][prn[i]%NRING]=_e;prn[i]++;}
 
+/* T2: pass toggles (measurement only): 1 = draw, 0 = skip */
+static int tg_sky=1,tg_water=1,tg_refl=1,tg_ui=1,tg_grade=1,tg_blit=1;
+
 int main(int argc,char**argv){
     int frames=60,sel=0,scanout=0,fps_ms=16,noflip=0,nosetcrtc=0,serial=0,pass_time=0;
     double tfix=-1.0;/* T1: >=0 pins animation time t (deterministic A/B captures) */
@@ -428,7 +432,13 @@ int main(int argc,char**argv){
         if(!strcmp(argv[i],"--nosetcrtc"))nosetcrtc=1;
         if(!strcmp(argv[i],"--tfix")&&i+1<argc)tfix=atof(argv[++i]);
         if(!strcmp(argv[i],"--serial"))serial=1;
-        if(!strcmp(argv[i],"--pass-time"))pass_time=1;}
+        if(!strcmp(argv[i],"--pass-time"))pass_time=1;
+        if(!strcmp(argv[i],"--no-sky"))tg_sky=0;
+        if(!strcmp(argv[i],"--no-water"))tg_water=0;
+        if(!strcmp(argv[i],"--no-refl"))tg_refl=0;
+        if(!strcmp(argv[i],"--no-ui"))tg_ui=0;
+        if(!strcmp(argv[i],"--no-grade"))tg_grade=0;
+        if(!strcmp(argv[i],"--no-blit"))tg_blit=0;}
     /* B6: the pacing sleep used to be built as {0, fps_ms*1000000}, so any
        --fps_ms >= 1000 made tv_nsec invalid and nanosleep returned EINVAL
        immediately - the "pacing" sleep became a busy loop. Negative values did
@@ -635,6 +645,14 @@ int main(int argc,char**argv){
     GLint l_p=glGetUniformLocation(lblP,"uProj"),l_v=glGetUniformLocation(lblP,"uView"),l_tex=glGetUniformLocation(lblP,"uTex"),l_col=glGetUniformLocation(lblP,"u_col");
     glUniform1i(su_e,0);glUniform1i(wu_e,0);glUniform1i(s_e,0);glUniform1i(l_tex,0);
     GLint s_tm=glGetUniformLocation(sceneP,"uTexM");glUniform1i(s_tm,1);
+    /* T2: grade uniform, set once per program (persists in program state) */
+    {
+        GLint su_g=glGetUniformLocation(skyP,"u_grade"),sw_g=glGetUniformLocation(waterP,"u_grade"),sg_g=glGetUniformLocation(sceneP,"u_grade");
+        float gv=tg_grade?1.0f:0.0f;
+        glUseProgram(skyP);glUniform1f(su_g,gv);
+        glUseProgram(waterP);glUniform1f(sw_g,gv);
+        glUseProgram(sceneP);glUniform1f(sg_g,gv);
+    }
 
     float proj[16],view[16],model[16];
     float eye[3]={0,2.6,11},ctr[3]={0,1.8,0},up[3]={0,1,0};
@@ -676,15 +694,18 @@ int main(int argc,char**argv){
         glBindFramebuffer(GL_FRAMEBUFFER,fbo);glEnable(GL_DEPTH_TEST);
         glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 
+        if(tg_sky){/* T2: --no-sky - clear stays, sky draw skipped */
         glUseProgram(skyP);
         glDisableVertexAttribArray(1);
         glUniform3f(su_f,fwd[0],fwd[1],fwd[2]);glUniform3f(su_r,rs[0],rs[1],rs[2]);glUniform3f(su_u,us[0],us[1],us[2]);
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,envTex);
         glBindBuffer(GL_ARRAY_BUFFER,skyVbo);glEnableVertexAttribArray(0);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        }
         PT_E(0);
 
         PT_B(1);
+        if(tg_water){
         glUseProgram(waterP);
         glUniformMatrix4fv(wu_p,1,GL_FALSE,proj);glUniformMatrix4fv(wu_v,1,GL_FALSE,view);
         glUniform1f(wu_t,t);glUniform3f(wu_c,eye[0],eye[1],eye[2]);
@@ -692,6 +713,7 @@ int main(int argc,char**argv){
         glBindBuffer(GL_ARRAY_BUFFER,vbo[8]);
         glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,24,(void*)0);glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,24,(void*)(12));
         glEnableVertexAttribArray(1);glDrawArrays(GL_TRIANGLES,0,m_water.nv);
+        }
         PT_E(1);
 
         int ni=0;
@@ -716,6 +738,7 @@ int main(int argc,char**argv){
         /* reflections: mirrored copies paint onto the water surface itself,
            so they bypass depth (real objects drawn after re-occlude them) */
         PT_B(2);
+        if(tg_refl){
         glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);
         for(int k=0;k<ni;k++){if(items[k].kind==6)continue;
             if(items[k].kind==0||items[k].kind==3||items[k].kind==4)continue; // skip small-object reflections
@@ -726,6 +749,7 @@ int main(int argc,char**argv){
             glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
             glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
         glEnable(GL_DEPTH_TEST);glDepthMask(GL_TRUE);
+        }
         PT_E(2);
         PT_B(3);
         glUniform1f(s_refl,0.0f);
@@ -739,6 +763,7 @@ int main(int argc,char**argv){
             else glDrawElements(GL_TRIANGLES,meshes[mi2]->ni,GL_UNSIGNED_SHORT,0);}
         PT_E(3);
 
+        if(tg_ui){/* T2: --no-ui skips labels AND ui_draw */
         PT_B(4);
         glUseProgram(lblP);
         glUniformMatrix4fv(l_p,1,GL_FALSE,proj);glUniformMatrix4fv(l_v,1,GL_FALSE,view);
@@ -756,7 +781,9 @@ int main(int argc,char**argv){
         PT_B(5);
         ui_draw(proj,view,lblP);
         PT_E(5);
+        }
         /* present: blit FBO color to the scanout surface */
+        if(tg_blit){/* T2: --no-blit - render-only measurement; scanout would present stale content */
         PT_B(6);
         glBindFramebuffer(GL_FRAMEBUFFER,0);glDisable(GL_DEPTH_TEST);glDisableVertexAttribArray(1);
         glUseProgram(blitP);
@@ -765,6 +792,7 @@ int main(int argc,char**argv){
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,(void*)0);glEnableVertexAttribArray(0);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
         PT_E(6);
+        }
         if(f==0){GLenum e;int n=0;while((e=glGetError())!=GL_NO_ERROR&&n<8){printf("GLERR 0x%x\n",e);n++;}}
         if(!scanout)glFinish();
         if(scanout){
