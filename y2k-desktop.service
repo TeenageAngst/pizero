@@ -8,11 +8,35 @@ ExecStartPre=/bin/sh -c "grep -q connected /sys/class/drm/card0-HDMI-A-1/status"
 # a dying instance can linger in an uninterruptible DRM ioctl holding the
 # master; wait for it to fully exit before starting (avoids KMS deadlock)
 ExecStartPre=/bin/sh -c "for i in $(seq 1 15); do pgrep -x scene720 >/dev/null 2>&1 || break; sleep 1; done"
-# --nosetcrtc: borrow fbcon's active CRTC/plane and present via SetPlane.
+#
+# --nosetcrtc: borrow fbcon's active CRTC/plane and present via drmModeSetPlane.
 # Never drmModeSetCrtc over a live fbcon on 6.18+rpt: it parks the HDMI pixel
-# clock (TMDS dies, screen goes NO INPUT). --fps_ms 33 caps load so the
-# wifi-watchdog doesn't read render starvation as a network death.
-ExecStart=/usr/local/bin/scene720 --scanout --nosetcrtc --select 1 --fps_ms 33
+# clock (TMDS dies, screen goes NO INPUT).
+#
+# Rendered at 1280x720 and scaled onto the live 1080p CRTC by the plane.
+# scene.c derives crtc_w/h from the CRTC's ACTIVE mode (drmModeGetCrtc), not
+# from the render size, so the plane fills the panel instead of sitting in the
+# corner. vc4 accepts this - verified on the Pi:
+#   borrow: crtc=97 active 1920x1080, render 1280x720 -> PLANE SCALES
+#   setplane ok - presenting into borrowed crtc=97 plane=86
+# Trade-off: the image is upscaled, so it is softer than native 1080p. Aspect
+# ratio is unchanged (both 1.778), so framing and projection are identical.
+#
+# --fps_ms 0: no pacing sleep. Measured on the Pi, 10s wall-clock windows:
+#   1080p  fps_ms 33    6.8 fps   <- what this unit used to run
+#   1080p  fps_ms  0    9.3 fps
+#   720p   fps_ms 33    9.8 fps
+#   720p   fps_ms  0   19.0 fps   <- this unit
+# The previous comment here claimed "--fps_ms 33 caps load so the
+# wifi-watchdog doesn't read render starvation as a network death". That did
+# not survive measurement: 33ms targets ~30fps and the scene renders at 6.8fps,
+# so the cap never bound; scene.c sleeps an unconditional 33ms after every
+# frame rather than the remainder of a budget, so it could only add latency;
+# and loadavg was 1.14 with the sleep vs 0.96 without - the scene is GPU-bound
+# on V3D 2.1 (STATUS.md: "CPU only ~8%"), so there was no CPU to starve.
+# If wifi-watchdog ever does misfire, look here first.
+ExecStart=/usr/local/bin/scene720 --scanout --nosetcrtc --select 1 --fps_ms 0
+
 Restart=on-failure
 RestartSec=5
 
