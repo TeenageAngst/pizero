@@ -375,6 +375,7 @@ int main(int argc,char**argv){
 
     int fd=open("/dev/dri/card0",O_RDWR);if(fd<0){perror("card0");return 1;}
     drmSetClientCap(fd,DRM_CLIENT_CAP_UNIVERSAL_PLANES,1);/* enumerate primary+cursor planes, not just overlays - needed to find fbcon's plane */
+    if(drmSetMaster(fd))fprintf(stderr,"note: drmSetMaster failed errno=%d (continuing; SetPlane will verdict)\n",errno);
     fprintf(stderr,"S1 card\n");
     struct gbm_device*gbm=gbm_create_device(fd);
     fprintf(stderr,"S2 gbm\n");
