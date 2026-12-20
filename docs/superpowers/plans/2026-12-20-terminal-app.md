@@ -83,8 +83,8 @@ assert box.getbbox() is not None
 assert any(box.getpixel((0, y)) > 0 for y in range(20))
 assert any(box.getpixel((11, y)) > 0 for y in range(20))
 
-# U+2502 vertical line touches top and bottom edges
-vert = cell(96)
+# U+2502 vertical line (95 + 2 = 97) touches top and bottom edges
+vert = cell(97)
 assert any(vert.getpixel((x, 0)) > 0 for x in range(12))
 assert any(vert.getpixel((x, 19)) > 0 for x in range(12))
 
@@ -108,7 +108,8 @@ Expected: `AssertionError: (192, 120)`
 - Build the codepoint list: `list(range(32, 127)) + list(range(0x2500, 0x2580)) + list(range(0x2580, 0x25A0))` (255 entries).
 - Keep `COLS = 16`, `CW, CH = 12, 20`; `ROWS = (len(CHARS)+COLS-1)//COLS` becomes 16, so `W, H = 192, 320`.
 - ASCII glyphs: keep exactly the current rendering (`font` at size 16, `d.text((cx+1, cy+2), ...)`).
-- Box/block glyphs: render at Consolas **size 22** (advance is exactly 12 px at this size), anchored `"ls"` at `(0, 18)` inside a fresh 12x20 transparent cell, clipped to the cell, then `img.alpha_composite(cell, (cx, cy))`. Size 22 plus the 18 px baseline puts the vertical stroke at y = -2..24 (clipped to the 20 px cell, touching both edges) and the horizontal stroke at y = 9..11, so adjacent cells connect.
+- Box-drawing glyphs U+2500..U+257F: Consolas lacks 24 of U+2500..U+259F, so render these with **Cascadia Mono** (`CascadiaMono.ttf`, fallback `CascadiaCode.ttf`, both cover all 160) at **size 20** (advance is exactly 12 px at this size), anchored `"ls"` at `(0, 17)` inside a fresh 12x20 transparent cell, threshold the alpha (`>=128 -> 255`), clipped to the cell, then `img.alpha_composite(white, (cx, cy))`. This places the single horizontal stroke on rows 9..11 and the vertical stroke on cols 4..6 so adjacent cells connect; double lines, corners, arcs and diagonals all align.
+- Block glyphs U+2580..U+259F: draw geometrically in the 12x20 cell (exact coverage): upper/lower/left/right 1/8..7/8 and half blocks, quadrants, and 25%/50%/75% dither shades for U+2591/U+2592/U+2593 (the font's shades are anti-aliased below the 0.5 alpha cutoff and would vanish).
 - Write the PNG and `font_data.h` exactly as today (alpha channel only).
 
 - [ ] **Step 4: Regenerate and check**

@@ -45,7 +45,7 @@ Mouse, selection, clipboard (OSC 52 no-op); scrollback view (hooks exist, stage 
 - **`keymap.h`** (new): pure evdev (US QWERTY) → terminal key translation + modifier tracking; host-testable without libvterm.
 - **`ui.h`**: delete state-4 placeholder; Enter on TERMINAL triggers zoom-in. MUSIC/MAIL unchanged.
 - **`scene.c`**: presentation state machine (`DESK / ZOOM_IN / TERM / ZOOM_OUT`) + clock; camera interpolation during zooms; draw dispatch; key routing; `term_pump()` every frame while a session exists; keyboard grab in TERM.
-- **`genfont.py` → `font_data.h`**: add box drawing U+2500–257F (128) and blocks U+2580–259F (32) after ASCII; 255 glyphs → 16×16 cells = 192×320 px. Lookup: ASCII→cp-32, U+2500..→95+(cp-0x2500), U+2580..→223+(cp-0x2580); else space.
+- **`genfont.py` → `font_data.h`**: add box drawing U+2500–257F (128) and blocks U+2580–259F (32) after ASCII; 255 glyphs → 16×16 cells = 192×320 px. Lookup: ASCII→cp-32, U+2500..→95+(cp-0x2500), U+2580..→223+(cp-0x2580); else space. ASCII stays Consolas 16; box drawing comes from Cascadia Mono (Consolas lacks 24 glyphs); blocks are drawn geometrically (the font's shades are anti-aliased below the alpha cutoff).
 
 ### B. Session / PTY (as carl)
 
