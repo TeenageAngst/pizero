@@ -942,6 +942,7 @@ int main(int argc,char**argv){
               }}
         term_pump();
         ui_tick(mono());
+        if(ui_quit)break;/* exit-confirm: fall through to normal cleanup, exit 0 */
         if((pmode==PM_TERM||pmode==PM_ZOOM_IN)&&term_is_dead()) zoom_out_begin(eye,ctr,t);
         if(pmode==PM_ZOOM_IN||pmode==PM_ZOOM_OUT){
             float u=(float)((mono()-zoom_t0)/ZOOM_SECS);

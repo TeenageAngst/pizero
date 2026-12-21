@@ -1,6 +1,7 @@
 /*
  * ui.h - in-scene keyboard-driven UI for the Y2K desktop.
- * States: 0=scene, 1=music window, 2=WireGuard panel, 3=peer detail, 4=editor.
+ * States: 0=scene, 1=music window, 2=WireGuard panel, 3=peer detail, 4=editor,
+ * 5=exit-to-terminal confirm (Esc from the bare scene; Enter quits to console).
  * Esc closes/backs out everywhere; every panel shows its own key hints.
  * Text = Consolas atlas (font_data.h) cutout quads, accumulated per frame and
  * drawn in ONE per-vertex-color batch (ui_text_flush); panels = flat quads.
@@ -15,6 +16,7 @@
 #include "wgctl.h"
 
 static int ui_state=0;
+static int ui_quit=0;/* exit-confirm dialog: scene.c breaks its loop, exits 0 */
 static int mm_sel=0, mt_sel=0, mvol=7;
 static char mtracks[24][48]; static int ntracks=0;
 
@@ -164,7 +166,7 @@ static const char *ui_peer_label(const WgPeer*p){
     wg_short_key(p->pubkey,buf,sizeof buf);
     return buf;
 }
-static void ui_force(int u){ui_state=(u>=0&&u<=4)?u:0;}
+static void ui_force(int u){ui_state=(u>=0&&u<=5)?u:0;}
 static void ui_tick(double now){
     wg.refresh_enabled=(ui_state==2||ui_state==3)?1:0;
     wg.pubip_wanted=(ui_state==2)?1:0;
@@ -304,6 +306,15 @@ static void ui_key(int code,int value,int*sel){
             if(*sel==0)ui_state=1;
             else if(*sel==1){wg_sel=0;wg_top=0;wg_on_exit=0;wg_exit_ask=0;wg_open(&wg);ui_state=2;}
         }
+        else if(code==KEY_ESC&&value==1)ui_state=5;/* exit-to-terminal confirm */
+        return;
+    }
+    if(ui_state==5){
+        /* exit-confirm: Enter quits to the console, Esc cancels. Press-only
+           (value==1) so autorepeat can't flicker 5->0->5 while held. */
+        if(value!=1)return;
+        if(code==KEY_ENTER)ui_quit=1;
+        else if(code==KEY_ESC)ui_state=0;
         return;
     }
     if(ui_state==1){
@@ -359,9 +370,9 @@ static void ui_draw(float*proj,float*view,float t){
     float vb[UI_VF];int vi=0;
     const float z=6.0f, px=-3.3f, py=0.3f, pw=6.6f, ph=4.0f;
     ui_z=z+0.05f;
-    /* dim backdrop (blended): MUSIC only - WireGuard app states 2-4 run over
-       scene.c's dark navy clear with no dim quad */
-    if(ui_state==1){
+    /* dim backdrop (blended): MUSIC and the exit confirm - WireGuard app states
+       2-4 run over scene.c's dark navy clear with no dim quad */
+    if(ui_state==1||ui_state==5){
     glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     ui_alpha=0.72f;
     ui_quad(-6,-1,6,7,z-0.3f,0.02f,0.02f,0.05f,vb,&vi);
@@ -386,6 +397,13 @@ static void ui_draw(float*proj,float*view,float t){
         snprintf(line,sizeof line,"VOL [%s] %d/10",bars,mvol);
         ui_text(line,tx,ty,sc,0.8f,0.9f,1.0f);ty-=0.4f;
         ui_text("UP/DN SELECT   L/R VOLUME   ESC CLOSE",tx,ty,sc*0.9f,0.6f,0.65f,0.75f);
+        ui_text_flush(proj,view);
+        return;
+    }
+    if(ui_state==5){
+        /* exit-confirm dialog: same amber as the WG EXIT confirm (ui_state==2) */
+        ui_text("EXIT TO TERMINAL?",tx,ty,sc*1.3f,1.0f,0.85f,0.55f);
+        ui_text("ENTER EXIT   ESC CANCEL",tx,ty-0.42f,sc*0.9f,1.0f,0.85f,0.55f);
         ui_text_flush(proj,view);
         return;
     }
