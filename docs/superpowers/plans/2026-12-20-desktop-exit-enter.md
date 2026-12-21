@@ -20,7 +20,7 @@
 - The getty drop-in preserves the live unit's ExecStart arguments verbatim and only adds `--autologin carl`. Live line (verified 2026-12-20): `ExecStart=-/sbin/agetty -o '-- \\u' --noreset --noclear - ${TERM}`.
 - **Do not restart `getty@tty1` while the desktop is running.** The unit has `TTYVTDisallocate=yes` and the desktop borrows fbcon's CRTC/plane — a VT dealloc/realloc under a live plane is the exact fragility the service's own comments warn about. Drop-in activates at next getty start (reboot). If immediate activation is ever wanted: restart getty@tty1 only while the console is showing (desktop stopped).
 - Strip CR from every payload file copied to the Pi after transfer with `sed -i 's/\r//g' <files>` (no `$` — PowerShell can't eat it; CRs only occur at line ends in these text payloads, so a global strip is exact). The repo checks out CRLF on Windows; stripping is mandatory for `.sh`/`.conf`/`.py`. C files need no stripping (gcc tolerates CRLF; previous scene.c deploys scp'd directly).
-- Build on the Pi, canonical line: `gcc -O2 -Wall -Wextra -I. -DW=1280 -DH=720 scene.c -o /tmp/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm -lvterm -lutil` (sources in `~/src`; if flags drift, cross-check the newest build line in `docs/superpowers/plans/2026-12-20-wireguard-app-mode.md`).
+- Build on the Pi, canonical line: `gcc -O2 -ffast-math -I/usr/include/libdrm -DW=1280 -DH=720 scene.c -o /tmp/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm -lvterm -lutil` (sources in `~/src`; if flags drift, cross-check the newest build line in `docs/superpowers/plans/2026-12-20-wireguard-app-mode.md`).
 - SSH to the Pi: `ssh -i "$env:USERPROFILE\.ssh\pi_zero" carl@10.0.0.224` (passwordless sudo). From PowerShell, inner double quotes in remote commands get stripped — two proven forms only: (1) **PS single-quoted remote command** when it contains no inner quotes (remote `$var`/`$?` pass through literally and expand in remote bash — e.g. `echo RC=$?`); (2) **PS double-quoted remote command with inner single quotes** for sed et al, keeping every `$` out of the remote script (e.g. `s/\r//g`, never `s/\r$//`).
 - Restarting `y2k-desktop` is for deployment only; reboots are user-driven only.
 
@@ -106,7 +106,7 @@ scp -i "$env:USERPROFILE\.ssh\pi_zero" ui.h scene.c carl@10.0.0.224:~/src/
 - [ ] **Step 2: Build on the Pi.**
 
 ```
-ssh -i "$env:USERPROFILE\.ssh\pi_zero" carl@10.0.0.224 'cd ~/src && gcc -O2 -Wall -Wextra -I. -DW=1280 -DH=720 scene.c -o /tmp/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm -lvterm -lutil && echo BUILD-OK'
+ssh -i "$env:USERPROFILE\.ssh\pi_zero" carl@10.0.0.224 'cd ~/src && gcc -O2 -ffast-math -I/usr/include/libdrm -DW=1280 -DH=720 scene.c -o /tmp/scene720 -lEGL -lGLESv2 -lgbm -lm -ldrm -lvterm -lutil && echo BUILD-OK'
 ```
 
 Expected: `BUILD-OK`, no errors (warnings acceptable). If the build fails on flags/sources, cross-check the newest build line in `docs/superpowers/plans/2026-12-20-wireguard-app-mode.md`.
@@ -216,11 +216,19 @@ Expected: the drop-in shown with `ExecStart=` (clear) followed by the agetty lin
 
 **Interfaces:** Consumes confirmed behavior from Task 4. Produces: committed regression tests covering the confirmed semantics only (DDT: high-level behavior, not implementation detail).
 
-- [ ] **Step 1: Check host-buildability of the UI logic.** Look at how `tests/wg_test.c` includes `wg.h` and decides whether `ui.h`'s state machine compiles without GL. If yes → Step 2a; if no → Step 2b only.
+- [ ] **Step 1: Confirm test form.** Review finding: `ui.h` does not compile host-side standalone (GL types, `DIR`/`opendir`, no self-contained includes — it only builds after scene.c's preamble), so a pure logic test would need stub headers. Prefer the on-Pi key-inject scenario harness (Step 2a) + exact-color render assertions (Step 2b); stub-header logic test only if the harness proves infeasible.
 
-- [ ] **Step 2a: Logic test `tests/ui_test.c`** (follow the `tests/wg_test.c` build/run pattern): assert — state 0 + Esc press → state 5; state 5 + Esc press → state 0; state 5 + Enter press → `ui_quit==1`; state 2 + Esc → `wg_exit_ask` armed and state stays 2 (panel regression); Esc behavior in states 1/3/4 unchanged.
+- [ ] **Step 2a: Key-inject scenario harness on the Pi** (extend `tests/key_inject.c`; stop the service first so `/tmp/scene.ppm` isn't contended). Run standalone offscreen `scene720 --frames 300` in background, inject uinput keys (events queue in the kernel buffer and are drained per frame — timing-forgiving), read the final `/tmp/scene.ppm` and process state per run:
+  - Esc press on bare desktop → dialog drawn (exact text color present);
+  - Esc press in dialog → back to state 0 (no dialog text);
+  - Esc autorepeat (value==2) on bare desktop → dialog does NOT open;
+  - Enter autorepeat in dialog → single quit: standalone process exits 0 once;
+  - Enter press in dialog → process exits 0 (the `ui_quit` path);
+  - Enter press while any panel is open (states 1-4) → process stays alive, panel still drawn (`ui_quit` negatives — the most destructive regression mode);
+  - Esc press in state 2 → old "EXIT WIREGUARD?" confirm drawn, state stays 2 (panel regression);
+  - `--open 6` → clamps to state 0 (no dialog text).
 
-- [ ] **Step 2b: Render test** (follow `tests/wg_render_smoke.sh` + `tests/check_wg_ppm.py`): `--open 5` render vs `--open 0` baseline → assert frames differ, dimmed surround present, light text pixels in the middle band.
+- [ ] **Step 2b: Visual render assertions** (follow `tests/wg_render_smoke.sh` + `tests/check_wg_ppm.py`): `--open 5 --tfix F` vs `--open 0 --tfix F` and vs `--open 5 --no-ui --tfix F` → assert exact dialog text color (255,217,140) count above threshold with-ui vs ~0 with `--no-ui`, plus dim-band luminance drop. Never use absolute amber thresholds against the animated sky (ledger ruling, Task 2).
 
 - [ ] **Step 3: Run the tests on the Pi**, copy sources/tests over per the established scp pattern, build, run. Expected: PASS.
 
